@@ -26,6 +26,13 @@ bytes; a hit on any of these fails the check:
 
 It also checks that the port sources the launcher needs are there
 (port/infamous2-lle/tools/rebuild.py), unless --no-expect-port.
+
+On macOS every .app found (at most three folders deep) must also pass
+`codesign --verify --deep --strict`: macOS 27 refuses as "damaged" a bundle
+whose executable alone carries a signature (the linker's ad-hoc one, or a
+`codesign -s -` of just the binary after a strip), so the whole bundle has
+to be signed. A .zip is unpacked with ditto there, which keeps the
+symlinks, modes and extended attributes the signature covers.
 """
 from __future__ import annotations
 
@@ -118,6 +125,9 @@ def unpack(path, tmp):
     """Unpack a bundle into tmp; returns (root to scan, cleanup callable)."""
     low = path.lower()
     if low.endswith('.zip'):
+        if sys.platform == 'darwin' and shutil.which('ditto'):
+            run(['ditto', '-x', '-k', path, tmp])
+            return tmp, None
         with zipfile.ZipFile(path) as z:
             z.extractall(tmp)
         return tmp, None
@@ -157,6 +167,35 @@ def unpack(path, tmp):
     raise RuntimeError('%s: unknown bundle type' % path)
 
 
+def app_bundles(root, depth=3):
+    """The .app folders under root, at most depth levels down."""
+    out = []
+    base = root.rstrip(os.sep).count(os.sep)
+    for dirpath, dirs, _ in os.walk(root):
+        if dirpath.endswith('.app'):
+            out.append(dirpath)
+            dirs[:] = []
+        elif dirpath.count(os.sep) - base >= depth:
+            dirs[:] = []
+    return out
+
+
+def check_signatures(root, label):
+    """codesign --verify --deep --strict on every .app (macOS only)."""
+    if sys.platform != 'darwin' or not shutil.which('codesign'):
+        return []
+    problems = []
+    for app in app_bundles(root):
+        r = subprocess.run(['codesign', '--verify', '--deep', '--strict', app],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            why = (r.stderr or r.stdout).strip().splitlines()
+            problems.append('%s: %s is not signed as a whole bundle (%s); '
+                            'macOS 27 calls it damaged: sign the .app, not just its executable'
+                            % (label, os.path.relpath(app, root), why[-1] if why else 'codesign failed'))
+    return problems
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('paths', nargs='+')
@@ -177,6 +216,7 @@ def main(argv=None):
             else:
                 root, cleanup = unpack(path, tmp)
             problems, found = scan(root, label)
+            problems += check_signatures(root, label)
         except RuntimeError as e:
             problems, found = ['%s: %s' % (label, e)], True
         finally:
