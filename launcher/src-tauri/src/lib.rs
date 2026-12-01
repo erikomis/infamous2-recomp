@@ -122,7 +122,9 @@ pub struct Settings {
     pub window_size: String,
     /// The player's own ICON0.PNG in the Dock instead of the placeholder:
     /// the game's (PS3_WINDOW_ICON) and the launcher's own (app_icon.rs).
-    pub game_icon: bool,
+    /// On by default since v0.2.24; the old `gameIcon` key (off by default)
+    /// is not read, so every install gets the game's icon.
+    pub dock_game_icon: bool,
     /// PS3_DISPLAY: the screen's name (or its 1-based number when two share
     /// a name); empty = the main screen.
     pub display: String,
@@ -218,7 +220,7 @@ impl Default for Settings {
             mouse_capture: true,
             window_mode: "windowed".into(),
             window_size: String::new(),
-            game_icon: true,
+            dock_game_icon: true,
             display: String::new(),
             vsync: true,
             frame_gen: false,
@@ -819,7 +821,7 @@ fn launch_env(s: &Settings, inst: &InstallInfo, input: &InputEnv) -> Vec<(String
     // On (the default): the copy's own ICON0.PNG, as every recomp shows its
     // game in the Dock. Off: the port's placeholder, named here because
     // run.sh's own default is the copy's icon too.
-    if s.game_icon {
+    if s.dock_game_icon {
         set("PS3_WINDOW_ICON", "game".into());
     } else {
         let placeholder = Path::new(&inst.port_dir).join("window_icon.png");
@@ -1153,7 +1155,7 @@ fn app_icon_cache() -> PathBuf {
 /// again when the copy's ICON0.PNG changed; the cached one when the copy is
 /// out of reach).
 fn composed_icon(s: &Settings) -> Option<PathBuf> {
-    if !s.game_icon {
+    if !s.dock_game_icon {
         return None;
     }
     app_icon::refresh(&app_icon_cache(), icon_source(s).as_deref())
@@ -2778,6 +2780,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_game_icon_key_is_not_read() {
+        // A launcher.json from before v0.2.24 holds the old default "off".
+        let s: Settings = serde_json::from_str(r#"{"gameIcon":false}"#).unwrap();
+        assert!(s.dock_game_icon);
+        let s: Settings = serde_json::from_str(r#"{"dockGameIcon":false}"#).unwrap();
+        assert!(!s.dock_game_icon);
+    }
+
+    #[test]
     fn base64_matches_rfc4648() {
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");
@@ -2878,7 +2889,7 @@ mod tests {
         assert!(!env.contains_key("PS3RECOMP_ENG_GPU_LIGHT")); // run.sh default stays
         assert!(!env.contains_key("PS3_DISPLAY_GAMMA"));
         assert_eq!(env.get("PS3_WINDOW_ICON").map(String::as_str), Some("game")); // the copy's icon by default
-        s.game_icon = false; // off and no placeholder in this install: run.sh decides
+        s.dock_game_icon = false; // off and no placeholder in this install: run.sh decides
         let env: BTreeMap<_, _> = launch_env(&s, &inst, &none).into_iter().collect();
         assert!(!env.contains_key("PS3_WINDOW_ICON"));
         s.gpu_light = false;
@@ -2899,7 +2910,7 @@ mod tests {
         s.mouse_capture = false;
         s.window_mode = "borderless".into();
         s.window_size = "1920x1080".into();
-        s.game_icon = true;
+        s.dock_game_icon = true;
         let env: BTreeMap<_, _> = launch_env(&s, &inst, &none).into_iter().collect();
         assert_eq!(env.get("PS3_MOUSE_CAPTURE").map(String::as_str), Some("0"));
         assert_eq!(env.get("PS3_WINDOW_MODE").map(String::as_str), Some("borderless"));

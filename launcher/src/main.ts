@@ -50,7 +50,7 @@ interface Settings {
   mouseCapture: boolean;
   windowMode: string;
   windowSize: string;
-  gameIcon: boolean;
+  dockGameIcon: boolean;
   display: string;
   vsync: boolean;
   frameGen: boolean;
@@ -433,7 +433,7 @@ function bindSettings() {
   bindCheck("mouse-invert", "mouseInvertY");
   bindCheck("mouse-invert-x", "mouseInvertX");
   bindCheck("mouse-capture", "mouseCapture");
-  bindCheck("game-icon", "gameIcon");
+  bindCheck("game-icon", "dockGameIcon");
   bindCheck("vsync", "vsync");
   bindCheck("q-vsync", "vsync");
   bindCheck("frame-gen", "frameGen");
@@ -584,7 +584,7 @@ function bindSettings() {
       mouseCapture: true,
       windowMode: "windowed",
       windowSize: "",
-      gameIcon: true,
+      dockGameIcon: true,
       display: "",
       vsync: true,
       frameGen: false,
