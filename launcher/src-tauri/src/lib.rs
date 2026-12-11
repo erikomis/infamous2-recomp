@@ -680,8 +680,13 @@ const OCCLUSION_VOLUME_FPS: &str = "5f740845528b0e62,7875289ea6b856a6";
 /// `${VAR-default}`, so an empty value turns a default off, exactly as on the
 /// command line.
 /// PS3_RES_SCALE for the `res_scale` setting: a multiple above 1 and up to 4
-/// (the runtime's range), or None for native (also for anything unparsable).
+/// (the runtime's range), "auto" (the runtime picks the largest quarter step
+/// that fits the screen; a build from before it falls back to native), or None
+/// for native (also for anything unparsable).
 fn res_scale_value(v: &str) -> Option<String> {
+    if v.trim().eq_ignore_ascii_case("auto") {
+        return Some("auto".into());
+    }
     let x: f32 = v.trim().parse().ok()?;
     if x > 1.0 && x <= 4.0 {
         Some(format!("{}", (x * 4.0).round() / 4.0))
@@ -3069,7 +3074,7 @@ mod tests {
         let env: BTreeMap<_, _> = launch_env(&s, &inst, &none).into_iter().collect();
         assert_eq!(env.get("PS3_AA").map(String::as_str), Some("smaa"));
         assert!(!env.contains_key("PS3_RES_SCALE"), "native resolution passes nothing");
-        for (v, want) in [("1.5", Some("1.5")), ("2", Some("2")), ("3", Some("3")), ("1", None), ("", None), ("9", None), ("x", None)] {
+        for (v, want) in [("1.5", Some("1.5")), ("2", Some("2")), ("3", Some("3")), ("auto", Some("auto")), ("1", None), ("", None), ("9", None), ("x", None)] {
             s.res_scale = v.into();
             let env: BTreeMap<_, _> = launch_env(&s, &inst, &none).into_iter().collect();
             assert_eq!(env.get("PS3_RES_SCALE").map(String::as_str), want, "res_scale {v:?}");
