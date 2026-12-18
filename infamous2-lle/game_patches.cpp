@@ -15,7 +15,8 @@
  *   PS3_PATCHES=<name>[,<name>...]   patch names as in the file (case-insensitive)
  *   PS3_PATCH_YML=<path>             default: RPCS3's patches/patch.yml
  */
-#include <CommonCrypto/CommonDigest.h>
+/* SHA-1 from the toolkit (header-only, the NID hash): CommonCrypto is Apple-only. */
+#include <ps3emu/nid.h>
 #include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -42,25 +43,25 @@ bool ppu_hash(const char* elf_path, char out[41])
     if (d.size() < 0x40 || memcmp(d.data(), "\x7f" "ELF", 4)) return false;
     const uint64_t phoff = be64(0x20);
     const uint32_t phentsize = be16(0x36), phnum = be16(0x38);
-    CC_SHA1_CTX c;
-    CC_SHA1_Init(&c);
+    ps3_sha1_ctx c;
+    ps3_sha1_init(&c);
     for (uint32_t i = 0; i < phnum; i++) {
         const size_t o = phoff + (size_t)i * phentsize;
         if (o + 56 > d.size()) return false;
-        CC_SHA1_Update(&c, &d[o], 4);       /* p_type, big-endian as stored */
-        CC_SHA1_Update(&c, &d[o + 4], 4);   /* p_flags */
+        ps3_sha1_update(&c, &d[o], 4);       /* p_type, big-endian as stored */
+        ps3_sha1_update(&c, &d[o + 4], 4);   /* p_flags */
         const uint64_t off = be64(o + 8), vaddr = be64(o + 16), filesz = be64(o + 32), memsz = be64(o + 40);
         if (be32(o) == 1 && memsz) {
             if (off + filesz > d.size()) return false;
-            CC_SHA1_Update(&c, &d[o + 16], 8);   /* p_vaddr */
-            CC_SHA1_Update(&c, &d[o + 40], 8);   /* p_memsz */
-            CC_SHA1_Update(&c, &d[off], (CC_LONG)filesz);
+            ps3_sha1_update(&c, &d[o + 16], 8);   /* p_vaddr */
+            ps3_sha1_update(&c, &d[o + 40], 8);   /* p_memsz */
+            ps3_sha1_update(&c, &d[off], (size_t)filesz);
             (void)vaddr;
         }
     }
-    unsigned char md[CC_SHA1_DIGEST_LENGTH];
-    CC_SHA1_Final(md, &c);
-    for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) snprintf(out + 2 * i, 3, "%02x", md[i]);
+    uint8_t md[20];
+    ps3_sha1_final(&c, md);
+    for (int i = 0; i < 20; i++) snprintf(out + 2 * i, 3, "%02x", md[i]);
     return true;
 }
 

@@ -47,9 +47,22 @@ extern "C" void infamous2_host_begin_activity(void);
 extern "C" int  infamous2_host_qos_enabled(void);
 extern "C" void infamous2_host_qos_self(void);
 #else
+#if defined(__ANDROID__)
+#include <pthread.h>
+#include <sys/mman.h>   /* the guest arena, see alloc_guest_vm */
+#include <time.h>
+#include <unistd.h>     /* gettid, for the ADPF session */
+#endif
 static inline void infamous2_host_begin_activity(void) {}
 static inline int  infamous2_host_qos_enabled(void) { return 0; }
+#if defined(__ANDROID__)
+/* infamous2_android.cpp: the ADPF session's threads, and each frame's time. */
+extern "C" void ps3_android_adpf_register_thread(int32_t tid);
+extern "C" void ps3_android_adpf_frame(int64_t target_ns, int64_t actual_ns);
+static inline void infamous2_host_qos_self(void) { ps3_android_adpf_register_thread((int32_t)gettid()); }
+#else
 static inline void infamous2_host_qos_self(void) {}
+#endif
 #endif
 
 #include <stdint.h>
@@ -123,7 +136,18 @@ int      cellGcm_drain_sema_blocked(void);
  * path anywhere else -- the same selection runtime/host/host_posix.c and the
  * toolkit's boot harness make. All three expose the same three entry points,
  * so the frame clock below is backend-agnostic. */
-#if defined(_WIN32)
+#if defined(__ANDROID__) && defined(PS3RECOMP_RSX_VULKAN)
+/* Android: the Vulkan backend (from the Resistance and PES 2013 ports via the
+ * inFAMOUS 1 port, Adreno-tested) over the same register-file draw engine
+ * Metal runs. */
+extern "C" int  rsx_vulkan_backend_init(uint32_t w, uint32_t h, const char* title);
+extern "C" void rsx_vulkan_backend_present(void);
+extern "C" int  rsx_vulkan_backend_pump_messages(void);
+#  define rsx_backend_init    rsx_vulkan_backend_init
+#  define rsx_backend_present rsx_vulkan_backend_present
+#  define rsx_backend_pump    rsx_vulkan_backend_pump_messages
+#  define RSX_BACKEND_NAME    "Vulkan"
+#elif defined(_WIN32)
 extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" void rsx_d3d12_backend_present(void);
 extern "C" int  rsx_d3d12_backend_pump_messages(void);
@@ -217,6 +241,18 @@ static void present_guest_frame(void)
     rsx_metal_backend_note_guest_frame();
 #endif
     if (g_flip_immediate) cellGcmTickFlip();
+#if defined(__ANDROID__)
+    /* ADPF: the time since the previous present against ~85% of the 30 fps
+     * budget, so the CPU governor keeps the clocks where the frame fits. */
+    {
+        static uint64_t s_prev_ns;
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        if (s_prev_ns && now > s_prev_ns && now - s_prev_ns < 250000000ull)
+            ps3_android_adpf_frame(28333333LL, (int64_t)(now - s_prev_ns));
+        s_prev_ns = now;
+    }
+#endif
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);
@@ -403,7 +439,16 @@ static bool alloc_guest_vm(void)
      * front and lazily backed by the OS: only pages the title touches cost
      * anything. It stops below the 0xE0000000 mark, so ppu_vm_size arms the
      * loader's bounds check for what is left. */
+#if defined(__ANDROID__)
+    /* mmap, not calloc: Android's allocator tags heap pointers and may refuse
+     * 3.5 GB up front; a NORESERVE mapping is page-aligned, zeroed and backed
+     * only where the title touches it (the Resistance port's arena). */
+    void* p = mmap(NULL, 0xE0000000u, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    vm_base = (p == MAP_FAILED) ? nullptr : (uint8_t*)p;
+#else
     vm_base = (uint8_t*)calloc(1, 0xE0000000u);
+#endif
     ppu_vm_size = 0xE0000000u;
 #endif
     return vm_base != nullptr;
@@ -423,8 +468,20 @@ extern "C" void infamous2_gpu_light_install(void);   /* gpu_light.c */
 extern "C" void infamous2_gpu_ssao_install(void);    /* gpu_ssao.c */
 extern "C" void infamous2_edge_watch_install(void);  /* edge_watch.c (PS3_EDGE_WATCH) */
 
+#ifdef __ANDROID__
+/* SDLActivity enters libmain.so through SDL_main (C linkage).
+ * infamous2_android.cpp makes the folders, the log and the environment run.sh
+ * makes on the Mac, and hands back the argv it would pass. */
+extern "C" int SDL_main(int argc, char** argv);
+void infamous2_android_setup(int* argc, char*** argv);
+#define main SDL_main
+#endif
+
 int main(int argc, char** argv)
 {
+#ifdef __ANDROID__
+    infamous2_android_setup(&argc, &argv);
+#endif
     if (argc < 2) {
         printf("usage: %s <PPU ELF>\n", argv[0]);
         return 2;
@@ -553,6 +610,32 @@ int main(int argc, char** argv)
         rc = ba.rc;
     } else {
         rc = ppu_run(entry, STACK_TOP);
+    }
+#elif defined(__ANDROID__)
+    /* SDL_main runs on a Java thread with a small stack; lifted code recurses
+     * on the host stack as deep as the guest does. Its own thread, with the
+     * 256 MB every other guest thread gets (mapped, committed as used). */
+    int rc;
+    {
+        struct boot_args { uint32_t entry; int rc; };
+        static boot_args ba;
+        ba.entry = entry; ba.rc = 0;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 256u * 1024u * 1024u);
+        pthread_t th;
+        auto body = [](void* a) -> void* {
+            boot_args* b = (boot_args*)a;
+            b->rc = ppu_run(b->entry, STACK_TOP);
+            return nullptr;
+        };
+        if (pthread_create(&th, &attr, body, &ba) != 0) {
+            fprintf(stderr, "[boot] could not start the guest thread\n");
+            return 1;
+        }
+        pthread_attr_destroy(&attr);
+        pthread_join(th, nullptr);
+        rc = ba.rc;
     }
 #else
     int rc = ppu_run(entry, STACK_TOP);

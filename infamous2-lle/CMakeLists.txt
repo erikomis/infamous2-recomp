@@ -195,7 +195,7 @@ endif()
 list(LENGTH LLE_SOURCES LLE_SOURCE_COUNT)
 message(STATUS "Firmware LLE:    ${LLE_SOURCE_COUNT} file(s)")
 
-add_executable(${PROJECT_NAME}
+set(INFAMOUS2_PORT_SOURCES
     main.cpp
     stubs.cpp
     gpu_light.c
@@ -212,6 +212,23 @@ add_executable(${PROJECT_NAME}
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
 )
+if(ANDROID)
+    # Android (experimental, android/): the game is a shared library that
+    # SDLActivity loads after libSDL2.so and enters through SDL_main.
+    # infamous2_android.cpp sets up the folders, the environment and the log
+    # run.sh provides on the Mac (the inFAMOUS 1 and Resistance ports' layout).
+    add_library(${PROJECT_NAME} SHARED ${INFAMOUS2_PORT_SOURCES} infamous2_android.cpp
+                infamous2_touch.cpp)
+    set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME main)
+    target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2 log android)
+    # Android 15+ devices may use 16 KB pages: every LOAD segment must be aligned to it.
+    target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections" "-Wl,-Bsymbolic-functions")
+    # The NDK puts -g on every compile; on the lifted chunks that multiplies the
+    # compiler's memory and the object size for symbols nobody reads.
+    set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-g0")
+else()
+    add_executable(${PROJECT_NAME} ${INFAMOUS2_PORT_SOURCES})
+endif()
 
 # heartbeat.c's check build: PS3_HEARTBEAT_POKE writes Cole's hit points at
 # given times, to watch the heartbeat (and the game's own low-health picture)
