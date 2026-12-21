@@ -222,6 +222,8 @@ extern "C" void rsx_metal_backend_note_guest_frame(void);
 extern "C" void infamous2_gclock_frame(void);
 /* heartbeat.c: the low-health heartbeat on the controller (PS3_HEARTBEAT). */
 extern "C" void infamous2_heartbeat_frame(void);
+/* draw_distance.c: the game's object draw distances scaled (PS3_DRAW_DISTANCE[_AUTO]). */
+extern "C" void infamous2_draw_distance_frame(void);
 /* Toolkit sys_timer.c: PS3_TB_SCALE, the guest timebase's rate in percent.
  * Weak: a toolkit without the knob links, and the toggle does nothing. */
 #if defined(_MSC_VER)
@@ -234,6 +236,7 @@ static void present_guest_frame(void)
 {
     infamous2_gclock_frame();
     infamous2_heartbeat_frame();
+    infamous2_draw_distance_frame();
     const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     rsx_backend_present();
     if (ft_t0) ps3_ft_span(PS3_FT_PRESENT, 0, 0, 0, ft_t0, ps3_ft_now());

@@ -135,7 +135,8 @@ def phases(spans, frames, settle):
         (ka, ma), (kb, mb) = sorted(medians.items())
         print(f"\n  median frame {label(kb)} vs {label(ka)}: {mb:.1f} vs {ma:.1f} ms ({100 * (mb - ma) / ma:+.1f}%)")
 
-GPU_WAIT_KIND = {0: "gpu wait (flush)", 1: "gpu wait (present)", 2: "gpu wait (in-flight)"}
+GPU_WAIT_KIND = {0: "gpu wait (flush)", 1: "gpu wait (present)", 2: "gpu wait (in-flight)",
+                 3: "vk submit (queue)", 4: "vk submit ring full"}
 
 SYSCALL_NAMES = {   # runtime/syscalls/lv2_syscall_table.h
     43: "thread_yield", 44: "thread_join", 85: "event_flag_wait", 92: "semaphore_wait",
@@ -146,7 +147,8 @@ SYSCALL_NAMES = {   # runtime/syscalls/lv2_syscall_table.h
 
 
 RSX_ROWS = ("acquire wait", "drain", "present", "encode (flush)", "encode (present)",
-            "gpu wait (flush)", "gpu wait (present)", "gpu wait (in-flight)", "readback",
+            "gpu wait (flush)", "gpu wait (present)", "gpu wait (in-flight)",
+            "vk submit (queue)", "vk submit ring full", "readback",
             "first-use compile", "texture upload")
 
 

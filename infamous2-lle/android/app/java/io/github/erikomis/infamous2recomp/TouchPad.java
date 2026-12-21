@@ -521,8 +521,13 @@ public class TouchPad extends View implements InputManager.InputDeviceListener {
 
     // ---- touch --------------------------------------------------------------
 
+    /** ANDROID_BENCH_NO_TOUCH=1 (files/env.txt): fps runs swallow every touch,
+     *  so a hand on the screen cannot walk Cole off the measuring spot. */
+    static boolean benchNoTouch;
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (benchNoTouch) return true;
         if (physical) return false;
         int action = e.getActionMasked();
         int idx = e.getActionIndex();

@@ -202,6 +202,7 @@ set(INFAMOUS2_PORT_SOURCES
     gpu_ssao.c
     edge_watch.c
     mesh_trim.c
+    draw_distance.c
     game_clock.c
     heartbeat.c
     game_patches.cpp
@@ -252,6 +253,53 @@ if(SPU_SOURCES)
         COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT)
     if(NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2")
+    endif()
+    # PORT_SPU_APPROX_FLOAT: the lifted SPU code's float arithmetic in the host's
+    # rounding (round to nearest) instead of the SPU's truncation -- a last-bit
+    # difference, as RPCS3's default "approximate xfloat" (spu_helpers.h,
+    # SPU_APPROX_FLOAT; from the inFAMOUS 1 port, +8-9% world fps on the tablet).
+    # ARM64 only; off by default.
+    option(PORT_SPU_APPROX_FLOAT "Lifted SPU float ops in host rounding (faster, last-bit differences)" OFF)
+    # PORT_SPU_APPROX_EXCLUDE: a regex of images that keep the exact float.
+    # All-approx made Cole invisible in inFAMOUS 2 (his shadow drew, his mesh
+    # did not), so the geometry images are left exact.
+    set(PORT_SPU_APPROX_EXCLUDE "" CACHE STRING
+        "Regex of lifted SPU image paths that keep exact float under PORT_SPU_APPROX_FLOAT")
+    if(PORT_SPU_APPROX_FLOAT AND SPU_LIFTED)
+        set(_approx_srcs ${SPU_LIFTED})
+        if(PORT_SPU_APPROX_EXCLUDE)
+            list(FILTER _approx_srcs EXCLUDE REGEX "${PORT_SPU_APPROX_EXCLUDE}")
+        endif()
+        list(LENGTH _approx_srcs _approx_n)
+        set_property(SOURCE ${_approx_srcs} APPEND PROPERTY COMPILE_DEFINITIONS SPU_APPROX_FLOAT)
+        message(STATUS "SPU float:       approximate (host rounding) in ${_approx_n} of ${SPU_IMAGE_COUNT} images")
+    endif()
+endif()
+
+# SPU regions (tools/apply_spu_regions.py, from the inFAMOUS 1 port): the job
+# modules' lifted functions compiled a second time with registers in C locals,
+# hooked in at the start of each lifted function. Present only once the tool
+# has run; then the hooks are in spu_recomp.c and these must be linked. With
+# PORT_SPU_REGIONS off, or on a host the regions have no form for, every hook
+# returns 0 and the lifted code runs. -frounding-math: nothing may move across
+# the change to round toward zero; -ffp-contract=off: the SPU has no fused
+# forms the compiler may invent. Runtime: PS3_SPU_REGIONS=0, and
+# PS3_SPU_REGIONS_SKIP/ONLY/FUNCS (runtime/spu/spu_region.h).
+if(PORT_ENABLE_SPU)
+    file(GLOB SPU_REGION_SOURCES CONFIGURE_DEPENDS "${SPU_DIR}/*/spu_regions.c")
+    if(SPU_REGION_SOURCES)
+        option(PORT_SPU_REGIONS "Run the SPU regions (AArch64 NEON)" ON)
+        list(LENGTH SPU_REGION_SOURCES SPU_REGION_COUNT)
+        target_sources(${PROJECT_NAME} PRIVATE ${SPU_REGION_SOURCES})
+        set_source_files_properties(${SPU_REGION_SOURCES} PROPERTIES
+            INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
+            COMPILE_OPTIONS "-O2;-frounding-math;-ffp-contract=off")
+        if(PORT_SPU_REGIONS AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$|^armv8")
+            set_property(SOURCE ${SPU_REGION_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SPU_REGIONS_NEON)
+            message(STATUS "SPU regions:     ${SPU_REGION_COUNT} image(s), NEON")
+        else()
+            message(STATUS "SPU regions:     ${SPU_REGION_COUNT} image(s), off (hooks return 0)")
+        endif()
     endif()
 endif()
 

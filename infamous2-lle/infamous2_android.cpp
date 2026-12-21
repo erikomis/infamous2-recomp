@@ -427,6 +427,12 @@ void infamous2_android_setup(int* argc, char*** argv)
      * env.txt with PS3RECOMP_ENG_GPU_LIGHT= (empty) puts both back on the SPUs. */
     set_default("PS3RECOMP_ENG_GPU_LIGHT", "07000B80:07384B80");
     set_default("PS3RECOMP_ENG_GPU_SSAO", "0F800000");
+    /* Objects drawn out to 80% of the PS3's distances (draw_distance.c): the
+     * SPU visibility work grows with the square of the distance. Tablet, at
+     * the pier: 12.0 fps at x1, 16.0 at x0.7, 16.7 at x0.5. Erik keeps it at
+     * 0.8-0.9 (below that the far scenery suffers). env.txt with
+     * PS3_DRAW_DISTANCE=1 gives the PS3's back. */
+    set_default("PS3_DRAW_DISTANCE", "0.8");
     /* PS3_ASPECT's HUD boundary (run.sh); read only with a wide aspect. */
     set_default("PS3_ASPECT_HUD_AFTER", "136d0d1989147bd8");
     set_default("PS3_VERBOSE", "0");
