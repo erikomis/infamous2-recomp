@@ -1106,6 +1106,11 @@ void infamous2_android_setup(int* argc, char*** argv)
     set_default("VK_FBFETCH", "1");
     set_default("PS3RECOMP_RSX_PRESENT_THREAD", "1");
     set_default("PS3RECOMP_ENG_TEXHASH_BACKOFF", "3");
+    /* Room for the open world's textures: at the engine's 1024 a wide view
+     * over the canal evicted and re-created up to 305 a frame (worst 5 s of
+     * a walking run 6.8 fps); at 3072 at most ~9, worst 5 s 11-13 fps, RSS
+     * about the same. env.txt PS3RECOMP_ENG_TEXCACHE=1024 = engine default. */
+    set_default("PS3RECOMP_ENG_TEXCACHE", "3072");
     /* No keyboard on a tablet: SDL controllers only. */
     set_default("PAD_NO_KEYBOARD", "1");
 
