@@ -1164,11 +1164,14 @@ mod tests {
         // the .app is tauri.conf.json's productName, its program Cargo's name
         let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         assert_eq!(start, format!("{}.app/Contents/MacOS/{}", conf["productName"].as_str().unwrap(), env!("CARGO_PKG_NAME")));
-        assert_eq!(p["start"]["args"], serde_json::json!(["--play", "--game", "{game}"]));
-        assert_eq!(p["prepare"]["args"], serde_json::json!(["--prepare", "--game", "{game}"]));
+        assert_eq!(p["start"]["args"], serde_json::json!(["--play", "--game", "{input:game}"]));
+        assert_eq!(p["prepare"]["args"], serde_json::json!(["--prepare", "--game", "{input:game}"]));
         assert!(matches!(mode(&args(&["--prepare", "--game", "/g"]), true), Mode::Prepare { .. }));
         assert!(matches!(mode(&args(&["--play", "--game", "/g"]), true), Mode::PlayDirect { .. }));
-        assert_eq!(p["game"]["check"]["ids"], serde_json::json!([TITLE_ID]));
+        // the player's copy is the input named game (the top-level game field is deprecated)
+        let game = p["inputs"].as_array().unwrap().iter().find(|i| i["id"] == "game").unwrap();
+        assert_eq!(game["check"]["ids"], serde_json::json!([TITLE_ID]));
+        assert!(p.get("game").is_none());
     }
 
     #[test]

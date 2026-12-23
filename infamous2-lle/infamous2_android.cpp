@@ -24,16 +24,19 @@
 
 #include <SDL2/SDL.h>
 #include <android/log.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -43,6 +46,8 @@
 #include <mutex>
 
 #include <string>
+
+#include "sys_ppu_thread.h"   /* g_ppu_threads: which starting thread is a guest PPU thread */
 
 static std::string s_root;
 static FILE* s_logf = nullptr;
@@ -145,6 +150,15 @@ static void read_env_file(void)
  *
  *   INFAMOUS2_ADRENO_TURBO=0  leave the GPU's power control alone
  *   INFAMOUS2_ADPF=0          no CPU performance-hint session
+ *   INFAMOUS2_ADPF_ACTUAL=cpu the work reported per frame is the CPU time of
+ *                             the busiest session thread, not the wall time
+ *                             between presents (default: wall, as before)
+ *   INFAMOUS2_TIMERSLACK_NS=n the timer slack every thread inherits (default
+ *                             1000 = 1 us, as before; 0 = leave the default)
+ * The last two come from the inFAMOUS 1 port (2026-12-22): below 30 fps the
+ * wall time is always over the target, so the session asks for the highest
+ * clocks on every thread for good, and the tablet reached 104-105 C within
+ * three minutes at ~20 fps.
  * -----------------------------------------------------------------------*/
 #define I2_KGSL_IOC_TYPE      0x09
 #define I2_KGSL_PROP_PWRCTRL  0xE
@@ -220,6 +234,100 @@ int64_t adpf_mono_ns()
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
+/* INFAMOUS2_ADPF_ACTUAL=cpu: each frame reports the CPU time the busiest
+ * session thread used since the previous present, not the wall time between
+ * presents. Wall time counts every wait on the SPUs and the GPU as work, so
+ * below 30 fps it is always over the target and the session keeps every
+ * thread at the highest clocks; the CPU time is what the frame really costs,
+ * and it lets the clocks come down when the threads are waiting. The target
+ * is unchanged (main.cpp's 28.3 ms). Same as inFAMOUS 1's INFAMOUS1_ADPF_ACTUAL,
+ * except that the samples follow the session's thread list as it changes
+ * (inF1 keeps the first 32 tids it sees). Default: wall time, as before. */
+bool s_adpf_actual_cpu = false;
+struct AdpfCpuSample { int32_t tid; int64_t cpu_ns; };
+AdpfCpuSample s_adpf_cpu_prev[kAdpfMaxTids];
+int s_adpf_cpu_nprev = 0;
+int64_t s_adpf_cpu_sample_ns = 0;  /* when s_adpf_cpu_prev was taken; 0 = none */
+/* For the log line every 10 s. */
+int64_t s_adpf_cpu_log_ns = 0, s_adpf_cpu_sum_ns = 0, s_adpf_cpu_max_ns = 0, s_adpf_cpu_wall_sum_ns = 0;
+int s_adpf_cpu_frames = 0, s_adpf_cpu_over = 0, s_adpf_cpu_wall_frames = 0;
+int32_t s_adpf_cpu_max_tid = 0;
+
+int64_t adpf_thread_cpu_ns(int32_t tid)
+{
+    /* CLOCK_THREAD_CPUTIME_ID of another thread of this process: the kernel's
+     * MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED) (linux/posix-timers.h). */
+    const clockid_t cid = (clockid_t)((~(unsigned)tid << 3) | 6u);
+    struct timespec ts;
+    if (clock_gettime(cid, &ts) != 0) return -1;   /* the thread has exited */
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+/* The frame's work for INFAMOUS2_ADPF_ACTUAL=cpu: the largest CPU-time delta
+ * among the session's threads since the previous present, at most the frame's
+ * wall time. Falls back to the wall time when no thread has a previous sample
+ * (the first frame, a new thread list, or after a skipped report: main.cpp
+ * reports no frame longer than 250 ms, and that delta would span both). */
+int64_t adpf_cpu_actual_locked(int64_t wall_ns, int64_t target_ns)
+{
+    const int64_t now = adpf_mono_ns();
+    const bool fresh = s_adpf_cpu_sample_ns > 0 && now - s_adpf_cpu_sample_ns <= wall_ns + wall_ns / 2 + 2000000LL;
+    AdpfCpuSample cur[kAdpfMaxTids];
+    int n = 0;
+    int64_t best = -1;
+    int32_t best_tid = 0;
+    for (int i = 0; i < s_adpf_num_tids; i++) {
+        const int32_t tid = s_adpf_tids[i];
+        const int64_t c = adpf_thread_cpu_ns(tid);
+        if (c < 0) continue;
+        cur[n++] = AdpfCpuSample{ tid, c };
+        if (!fresh) continue;
+        for (int j = 0; j < s_adpf_cpu_nprev; j++) {
+            if (s_adpf_cpu_prev[j].tid != tid) continue;
+            const int64_t d = c - s_adpf_cpu_prev[j].cpu_ns;
+            if (d > best) { best = d; best_tid = tid; }
+            break;
+        }
+    }
+    memcpy(s_adpf_cpu_prev, cur, sizeof cur[0] * (size_t)n);
+    s_adpf_cpu_nprev = n;
+    s_adpf_cpu_sample_ns = now;
+
+    int64_t actual = wall_ns;
+    if (best > 0) {
+        actual = best < wall_ns ? best : wall_ns;
+        s_adpf_cpu_sum_ns += actual;
+        s_adpf_cpu_wall_sum_ns += wall_ns;
+        s_adpf_cpu_frames++;
+        if (actual > target_ns) s_adpf_cpu_over++;
+        if (actual > s_adpf_cpu_max_ns) { s_adpf_cpu_max_ns = actual; s_adpf_cpu_max_tid = best_tid; }
+    } else {
+        s_adpf_cpu_wall_frames++;
+    }
+    if (!s_adpf_cpu_log_ns) s_adpf_cpu_log_ns = now;
+    if (now - s_adpf_cpu_log_ns >= 10000000000LL) {
+        if (s_adpf_cpu_frames) {
+            char path[64], comm[32] = "?";
+            snprintf(path, sizeof path, "/proc/self/task/%d/comm", (int)s_adpf_cpu_max_tid);
+            if (FILE* f = fopen(path, "r")) {
+                if (fgets(comm, sizeof comm, f)) comm[strcspn(comm, "\n")] = 0;
+                fclose(f);
+            }
+            fprintf(stderr, "[adpf] cpu actual: avg %.1f ms (wall avg %.1f ms), max %.1f ms on %d '%s', "
+                            "%d%% of %d frames over the %.1f ms target, %d wall fallback, %d threads\n",
+                    (double)s_adpf_cpu_sum_ns / s_adpf_cpu_frames / 1e6,
+                    (double)s_adpf_cpu_wall_sum_ns / s_adpf_cpu_frames / 1e6, (double)s_adpf_cpu_max_ns / 1e6,
+                    (int)s_adpf_cpu_max_tid, comm, s_adpf_cpu_over * 100 / s_adpf_cpu_frames, s_adpf_cpu_frames,
+                    (double)target_ns / 1e6, s_adpf_cpu_wall_frames, n);
+        }
+        s_adpf_cpu_log_ns = now;
+        s_adpf_cpu_sum_ns = s_adpf_cpu_wall_sum_ns = s_adpf_cpu_max_ns = 0;
+        s_adpf_cpu_frames = s_adpf_cpu_over = s_adpf_cpu_wall_frames = 0;
+        s_adpf_cpu_max_tid = 0;
+    }
+    return actual;
+}
+
 void adpf_prune_dead_locked()
 {
     const pid_t pid = getpid();
@@ -263,6 +371,10 @@ void adpf_init_locked()
         fprintf(stderr, "[adpf] off (INFAMOUS2_ADPF=%s)\n", e);
         return;
     }
+    if (const char* a = getenv("INFAMOUS2_ADPF_ACTUAL"); a && strcasecmp(a, "cpu") == 0) {
+        s_adpf_actual_cpu = true;
+        fprintf(stderr, "[adpf] actual = CPU time of the busiest session thread (INFAMOUS2_ADPF_ACTUAL=cpu)\n");
+    }
     s_adpf_lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
     if (!s_adpf_lib) return;
 #define I2_SYM(f, n) s_adpf_api.f = reinterpret_cast<decltype(s_adpf_api.f)>(dlsym(s_adpf_lib, n))
@@ -284,10 +396,529 @@ void adpf_init_locked()
 }
 }  // namespace
 
+/* ---------------------------------------------------------------------------
+ * Thread placement (CPU affinity), from the inFAMOUS 1 port
+ * (infamous1-lle/infamous1_android.cpp, 2026-12-22: with its SPU and RSX
+ * threads on the "noslow" cores the prime core held only the main PPU thread
+ * and the world went from ~17 to 20-21 fps). infamous2_android_setup sets
+ * INFAMOUS2_RSX_CPUS=prime, INFAMOUS2_SPU_CPUS=noslow and
+ * INFAMOUS2_MAIN_CPUS=noslow by default (the fastest layout on the tablet);
+ * INFAMOUS2_THREAD_PLACE=0 in env.txt turns placement off, and then no
+ * thread is named, placed or re-niced and nothing here runs but one log line.
+ *
+ * Cores are told apart by cpuinfo_max_freq: prime = the highest, slow = the
+ * lowest (Snapdragon 8s Gen 4: cpu7, the X4, is prime; cpu0-1, the 2.0 GHz
+ * A720s, are slow). inFAMOUS 2 differs from inFAMOUS 1: its main PPU thread
+ * is nearly idle (<3% of the game's CPU, it waits on the SPU light tasks and
+ * the flip), the SPU threads are ~60-68% and the RSX thread ~20% -- the frame
+ * clock that walks the FIFO is the one serial thread worth the prime core.
+ * The knobs let either layout be measured:
+ *
+ *   INFAMOUS2_THREAD_PLACE=1        placement, inFAMOUS 1's base layout: the
+ *                                   main PPU thread on every core but the slow
+ *                                   ones, every other thread off the prime
+ *                                   core, audio threads on the slow cores
+ *   INFAMOUS2_MAIN_CPUS=<set>       the guest's main PPU thread (default fast)
+ *   INFAMOUS2_RSX_CPUS=<set>        the frame clock: FIFO walk, draws ("rsx fifo")
+ *   INFAMOUS2_PRESENT_CPUS=<set>    the present thread (PS3RECOMP_RSX_PRESENT_THREAD)
+ *   INFAMOUS2_SPU_CPUS=<set>        the SPU threads ("spu N", N in start order)
+ *   INFAMOUS2_PPU_CPUS=<set>        the other guest PPU threads that join ADPF
+ *                                   (priority < 1500: SPURS handler, kicker, ...)
+ *   INFAMOUS2_AUDIO_SPU=<n>         the n-th SPU thread to start is the audio one...
+ *   INFAMOUS2_AUDIO_SPU_CPUS=<set>  ...and runs here (default with AUDIO_SPU: slow)
+ *   INFAMOUS2_REST_CPUS=<set>       every other thread (default: all but prime)
+ * Any *_CPUS knob turns placement on; the RSX, present, SPU and PPU threads
+ * follow REST unless their own knob is set; INFAMOUS2_THREAD_PLACE=0 keeps it
+ * off whatever else is set.
+ * <set>: prime | fast (every core but the slow ones) | noslow (neither prime
+ * nor slow) | slow | all | a list of core numbers and ranges ("2-6", "0,1,7").
+ *   INFAMOUS2_MAIN_NICE / _RSX_NICE / _SPU_NICE=<-20..19>
+ *   INFAMOUS2_ADPF_MAIN=1           the main PPU thread joins the ADPF session
+ *                                   (it is the one frame thread that does not)
+ *   INFAMOUS2_THREAD_NAMES=1        name the threads, place nothing
+ *   INFAMOUS2_SCHEDSTAT=1           every 10 s, how the scheduler treated each
+ *                                   busy thread (read-only; works with placement off)
+ * Any knob here names the threads ("ppu main", "rsx fifo", "rsx present",
+ * "spu N", "p <guest name>"; a thread that inherited "ppu main" or "rsx fifo"
+ * from the thread that made it gets a ">" after it).
+ *
+ * How a thread is recognised: main.cpp calls infamous2_android_main_ppu_thread
+ * and infamous2_android_rsx_thread from those two threads. Every other frame
+ * thread announces itself through ps3_android_adpf_register_thread (host_qos.h
+ * on the SPU and interactive guest PPU threads, rsx_present_thread.h on the
+ * present thread): a guest PPU thread is found in g_ppu_threads by its
+ * pthread_t, the present thread is the first one the RSX thread spawned (it
+ * inherits the "rsx fifo" name), and the rest are SPU threads. The toolkit is
+ * unchanged. A placer thread re-applies every set each 2 s, so new threads,
+ * and any reset (a cgroup move on background/foreground), are put right.
+ * -----------------------------------------------------------------------*/
+namespace {
+enum PlaceKind : uint8_t { PK_NONE, PK_MAIN, PK_RSX, PK_PRESENT, PK_SPU, PK_AUDIO_SPU, PK_PPU };
+const char* const kPlaceKindName[] = { "", "ppu main", "rsx fifo", "rsx present", "spu", "audio spu", "ppu" };
+struct PlaceThread { int tid; PlaceKind kind; int index; };
+constexpr int kPlaceMaxThreads = 256;
+constexpr int kPlaceMaxCpus = 64;
+
+/* Read once in place_init(), before the game starts any thread. */
+bool s_pl_place = false;      /* affinity */
+bool s_pl_hooks = false;      /* any knob: the hooks name the threads they know */
+bool s_pl_schedstat = false;
+bool s_pl_adpf_main = false;
+int s_pl_ncpu = 0;
+long s_pl_freq[kPlaceMaxCpus];
+long s_pl_hi = 0, s_pl_lo = 0;
+cpu_set_t s_pl_main, s_pl_rsx, s_pl_present, s_pl_spu, s_pl_audio_cpus, s_pl_ppu, s_pl_rest, s_pl_slow;
+bool s_pl_have_rsx, s_pl_have_present, s_pl_have_spu, s_pl_have_ppu;
+int s_pl_audio_spu = -1;
+
+std::mutex s_pl_mu;
+PlaceThread s_pl_threads[kPlaceMaxThreads];
+int s_pl_nthreads = 0;
+int s_pl_spu_seq = 0;
+bool s_pl_present_seen = false;
+
+int pl_gettid() { return (int)syscall(SYS_gettid); }
+
+/* "2-6", "0,1,7": the cores of `set` among this device's. */
+const char* pl_cpus_str(const cpu_set_t* set, char* buf, size_t cap)
+{
+    size_t p = 0;
+    buf[0] = 0;
+    for (int i = 0; i < s_pl_ncpu; i++) {
+        if (!CPU_ISSET(i, set)) continue;
+        int j = i;
+        while (j + 1 < s_pl_ncpu && CPU_ISSET(j + 1, set)) j++;
+        const int w = j > i ? snprintf(buf + p, cap - p, "%s%d-%d", p ? "," : "", i, j)
+                            : snprintf(buf + p, cap - p, "%s%d", p ? "," : "", i);
+        if (w < 0 || (size_t)w >= cap - p) break;
+        p += (size_t)w;
+        i = j;
+    }
+    if (!p) snprintf(buf, cap, "none");
+    return buf;
+}
+
+/* <set> (see above) into `out`; false, and `out` untouched, when the knob is
+ * unset, not understood or names no core of this device. */
+bool pl_parse_set(const char* knob, cpu_set_t* out)
+{
+    const char* e = getenv(knob);
+    if (!e || !*e) return false;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    const bool all = !strcmp(e, "all"), prime = !strcmp(e, "prime"), fast = !strcmp(e, "fast"),
+               noslow = !strcmp(e, "noslow"), slow = !strcmp(e, "slow");
+    if (all || prime || fast || noslow || slow) {
+        for (int i = 0; i < s_pl_ncpu; i++) {
+            const bool is_prime = s_pl_freq[i] == s_pl_hi, is_slow = s_pl_freq[i] == s_pl_lo;
+            if (all || (prime && is_prime) || (fast && !is_slow) || (noslow && !is_prime && !is_slow) ||
+                (slow && is_slow))
+                CPU_SET(i, &set);
+        }
+    } else {
+        for (const char* q = e; *q;) {
+            char* end;
+            const long a = strtol(q, &end, 10);
+            if (end == q) { CPU_ZERO(&set); break; }
+            long b = a;
+            if (*end == '-') {
+                const char* r = end + 1;
+                b = strtol(r, &end, 10);
+                if (end == r) { CPU_ZERO(&set); break; }
+            }
+            for (long c = a; c <= b; c++) if (c >= 0 && c < s_pl_ncpu) CPU_SET((int)c, &set);
+            if (*end == ',') end++;
+            else if (*end) { CPU_ZERO(&set); break; }
+            q = end;
+        }
+    }
+    if (CPU_COUNT(&set) == 0) {
+        fprintf(stderr, "[android] thread placement: %s=%s not understood, ignored\n", knob, e);
+        return false;
+    }
+    *out = set;
+    char b[96];
+    fprintf(stderr, "[android] thread placement: %s=%s -> cpu %s\n", knob, e, pl_cpus_str(&set, b, sizeof b));
+    return true;
+}
+
+void pl_nice_self(const char* knob)
+{
+    const char* e = getenv(knob);
+    if (!e || !*e) return;
+    const int n = atoi(e);
+    if (n < -20 || n > 19) return;
+    const int tid = pl_gettid();
+    if (setpriority(PRIO_PROCESS, (id_t)tid, n) != 0)
+        fprintf(stderr, "[android] %s=%d refused (errno %d)\n", knob, n, errno);
+    else
+        fprintf(stderr, "[android] thread %d nice %d (%s)\n", tid, n, knob);
+}
+
+/* What we know of `tid`; PK_NONE for a thread nobody announced. */
+PlaceKind pl_kind_of(int tid, int* index)
+{
+    std::lock_guard<std::mutex> lk(s_pl_mu);
+    for (int i = 0; i < s_pl_nthreads; i++)
+        if (s_pl_threads[i].tid == tid) { if (index) *index = s_pl_threads[i].index; return s_pl_threads[i].kind; }
+    return PK_NONE;
+}
+
+void pl_remember_locked(int tid, PlaceKind kind, int index)
+{
+    for (int i = 0; i < s_pl_nthreads; i++)
+        if (s_pl_threads[i].tid == tid) { s_pl_threads[i].kind = kind; s_pl_threads[i].index = index; return; }
+    if (s_pl_nthreads >= kPlaceMaxThreads) {   /* drop the threads that have ended */
+        const pid_t pid = getpid();
+        int keep = 0;
+        for (int i = 0; i < s_pl_nthreads; i++)
+            if (syscall(SYS_tgkill, pid, (pid_t)s_pl_threads[i].tid, 0) == 0) s_pl_threads[keep++] = s_pl_threads[i];
+        s_pl_nthreads = keep;
+        if (s_pl_nthreads >= kPlaceMaxThreads) return;
+    }
+    s_pl_threads[s_pl_nthreads++] = PlaceThread{ tid, kind, index };
+}
+
+/* The cores a thread of this kind belongs on. */
+const cpu_set_t* pl_set_for(PlaceKind kind, bool audio_name)
+{
+    switch (kind) {
+    case PK_MAIN:      return &s_pl_main;
+    case PK_RSX:       return s_pl_have_rsx ? &s_pl_rsx : &s_pl_rest;
+    case PK_PRESENT:   return s_pl_have_present ? &s_pl_present : &s_pl_rest;
+    case PK_SPU:       return s_pl_have_spu ? &s_pl_spu : &s_pl_rest;
+    case PK_AUDIO_SPU: return &s_pl_audio_cpus;
+    case PK_PPU:       return s_pl_have_ppu ? &s_pl_ppu : &s_pl_rest;
+    default:           return audio_name ? &s_pl_slow : &s_pl_rest;
+    }
+}
+
+void pl_place(int tid, PlaceKind kind, int index)
+{
+    if (!s_pl_place) return;
+    const cpu_set_t* set = pl_set_for(kind, false);
+    char b[96];
+    if (sched_setaffinity(tid, sizeof *set, set) == 0)
+        fprintf(stderr, "[android] thread placement: %d '%s' %d -> cpu %s\n", tid, kPlaceKindName[kind],
+                index, pl_cpus_str(set, b, sizeof b));
+    else
+        fprintf(stderr, "[android] thread placement: %d '%s' refused (errno %d)\n", tid, kPlaceKindName[kind], errno);
+}
+
+/* A thread announcing itself through the ADPF hook (see above), on itself. */
+void pl_note_thread(int tid)
+{
+    if (!s_pl_hooks || tid != pl_gettid()) return;
+    if (pl_kind_of(tid, nullptr) != PK_NONE) return;   /* the main or RSX thread, or seen */
+    PlaceKind kind = PK_SPU;
+    int index = 0;
+    char name[16] = "";
+    /* A guest PPU thread: pthread_create has stored its pthread_t in the slot
+     * before the thread runs (bionic holds the new thread until then). */
+    const pthread_t self = pthread_self();
+    for (int i = 0; i < PPU_THREAD_MAX; i++) {
+        const ppu_thread_info* t = &g_ppu_threads[i];
+        const int st = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+        if ((st == PPU_THREAD_STATE_RUNNING || st == PPU_THREAD_STATE_DETACHED) &&
+            pthread_equal(t->host_thread, self)) {
+            kind = PK_PPU;
+            index = i;
+            snprintf(name, sizeof name, "p %s", t->name);
+            break;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(s_pl_mu);
+        if (kind != PK_PPU) {
+            char comm[17] = "";
+            prctl(PR_GET_NAME, comm, 0, 0, 0);
+            if (!s_pl_present_seen && (!strcmp(comm, "rsx fifo") || !strcmp(comm, "rsx fifo>"))) {
+                kind = PK_PRESENT;
+                s_pl_present_seen = true;
+                snprintf(name, sizeof name, "rsx present");
+            } else {
+                index = s_pl_spu_seq++;
+                kind = index == s_pl_audio_spu ? PK_AUDIO_SPU : PK_SPU;
+                snprintf(name, sizeof name, "spu %d", index);
+            }
+        }
+        pl_remember_locked(tid, kind, index);
+    }
+    prctl(PR_SET_NAME, name, 0, 0, 0);
+    if (kind == PK_SPU || kind == PK_AUDIO_SPU) pl_nice_self("INFAMOUS2_SPU_NICE");
+    pl_place(tid, kind, index);
+}
+
+bool pl_read_small(const char* path, char* buf, size_t cap)
+{
+    buf[0] = 0;
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+    const size_t n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    return n > 0;
+}
+
+/* INFAMOUS2_SCHEDSTAT=1 (inFAMOUS 1's INFAMOUS1_SCHEDSTAT): every 10 s, for
+ * each thread that ran more than 2% of the period, how the scheduler treated
+ * it (/proc/self/task/<tid>/schedstat and status): the share of the period it
+ * ran, the share it sat RUNNABLE waiting for a core, how often it gave the
+ * core up (voluntary: a futex, a sleep) and was taken off it (involuntary),
+ * the core it ran on last and the cores it may use. Then the online / isolated
+ * cores and each cpufreq policy's current frequency and ceiling (thermal
+ * throttling lowers the ceiling). A sampling profile cannot tell a thread that
+ * is blocked from one that is runnable and not getting a core; this can. */
+void pl_schedstat_report(double period_s)
+{
+    struct Prev { int tid; unsigned long long run, wait, slices, vol, invol; };
+    enum { MAXP = 512 };
+    static Prev prev[MAXP];
+    static int nprev = 0;
+    static bool first = true;
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return;
+    if (!first) fprintf(stderr, "[sched] ---- last %.1f s ----\n", period_s);
+    while (dirent* e = readdir(d)) {
+        const int tid = atoi(e->d_name);
+        if (tid <= 0) continue;
+        char path[80], buf[2048];
+        unsigned long long run = 0, wait = 0, slices = 0, vol = 0, invol = 0;
+        snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
+        const bool have_ss = pl_read_small(path, buf, sizeof buf) && sscanf(buf, "%llu %llu %llu", &run, &wait, &slices) == 3;
+        snprintf(path, sizeof path, "/proc/self/task/%d/status", tid);
+        if (pl_read_small(path, buf, sizeof buf)) {
+            static const char kv[] = "\nvoluntary_ctxt_switches:", kn[] = "\nnonvoluntary_ctxt_switches:";
+            if (const char* q = strstr(buf, kv)) vol = strtoull(q + sizeof kv - 1, nullptr, 10);
+            if (const char* q = strstr(buf, kn)) invol = strtoull(q + sizeof kn - 1, nullptr, 10);
+        }
+        Prev* pv = nullptr;
+        for (int i = 0; i < nprev && !pv; i++) if (prev[i].tid == tid) pv = &prev[i];
+        if (!pv && nprev < MAXP) { pv = &prev[nprev++]; *pv = Prev{ tid, run, wait, slices, vol, invol }; continue; }
+        if (!pv) continue;
+        const double run_pct = (double)(run - pv->run) / 1e7 / period_s, wait_pct = (double)(wait - pv->wait) / 1e7 / period_s;
+        if (!first && (run_pct >= 2.0 || wait_pct >= 2.0)) {
+            char comm[32] = "", st[1024];
+            int cpu = -1;
+            snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+            pl_read_small(path, comm, sizeof comm);
+            comm[strcspn(comm, "\n")] = 0;
+            snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+            if (pl_read_small(path, st, sizeof st)) {
+                /* field 39 (processor), counted after the ")" that ends comm */
+                const char* q = strrchr(st, ')');
+                for (int f = 2; q && f < 39; f++) q = strchr(q + 1, ' ');
+                if (q) cpu = atoi(q + 1);
+            }
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            unsigned mask = 0;
+            if (sched_getaffinity(tid, sizeof set, &set) == 0)
+                for (int c = 0; c < 32; c++) if (CPU_ISSET(c, &set)) mask |= 1u << c;
+            const PlaceKind kind = pl_kind_of(tid, nullptr);
+            fprintf(stderr, "[sched] %5d %-15s run=%5.1f%% runnable-waiting=%5.1f%%%s slices/s=%-6.0f voluntary/s=%-6.0f "
+                            "involuntary/s=%-6.0f last-cpu=%d allowed=0x%X%s%s\n",
+                    tid, comm, run_pct, wait_pct, have_ss ? "" : " (no schedstat)",
+                    (double)(slices - pv->slices) / period_s, (double)(vol - pv->vol) / period_s,
+                    (double)(invol - pv->invol) / period_s, cpu, mask,
+                    kind != PK_NONE ? " <- " : "", kPlaceKindName[kind]);
+        }
+        *pv = Prev{ tid, run, wait, slices, vol, invol };
+    }
+    closedir(d);
+    if (!first) {
+        char a[256], b[256], line[512];
+        int p = 0;
+        pl_read_small("/sys/devices/system/cpu/online", a, sizeof a);
+        a[strcspn(a, "\n")] = 0;
+        if (!pl_read_small("/sys/devices/system/cpu/isolated", b, sizeof b)) snprintf(b, sizeof b, "?");
+        b[strcspn(b, "\n")] = 0;
+        line[0] = 0;
+        for (int c = 0; c < 16; c++) {
+            char cur[64], max[64], path[96];
+            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_cur_freq", c);
+            if (!pl_read_small(path, cur, sizeof cur)) continue;
+            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_max_freq", c);
+            if (!pl_read_small(path, max, sizeof max)) snprintf(max, sizeof max, "0");
+            p += snprintf(line + p, sizeof line - (size_t)p, " %d:%ld/%ld", c, atol(cur) / 1000, atol(max) / 1000);
+            if (p >= (int)sizeof line - 32) break;
+        }
+        fprintf(stderr, "[sched] cpus online=%s isolated=%s | policy:cur/max MHz%s\n", a, b, line);
+    }
+    first = false;
+}
+
+/* Every 2 s: each thread of the process onto its cores, again if it was moved
+ * (a new thread, or a cgroup change that reset its mask). */
+void* pl_loop(void*)
+{
+    prctl(PR_SET_NAME, "placer", 0, 0, 0);
+    int ss_tick = 0;
+    struct timespec ss_t0;
+    clock_gettime(CLOCK_MONOTONIC, &ss_t0);
+    for (;;) {
+        DIR* d = opendir("/proc/self/task");
+        if (d) {
+            while (dirent* e = readdir(d)) {
+                const int tid = atoi(e->d_name);
+                if (tid <= 0) continue;
+                char path[64], comm[32] = "";
+                snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+                pl_read_small(path, comm, sizeof comm);
+                comm[strcspn(comm, "\n")] = 0;
+                int index = 0;
+                const PlaceKind kind = pl_kind_of(tid, &index);
+                /* A thread that inherited the name of the thread that made it
+                 * ("ppu main", "rsx fifo") and is not that thread: mark it, so
+                 * top and simpleperf do not show two of them. */
+                if (kind == PK_NONE && (!strcmp(comm, "ppu main") || !strcmp(comm, "rsx fifo"))) {
+                    strcat(comm, ">");
+                    snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+                    if (FILE* f = fopen(path, "w")) { fputs(comm, f); fclose(f); }
+                }
+                if (!s_pl_place) continue;
+                const bool audio = strstr(comm, "Audio") || strstr(comm, "audio");
+                const cpu_set_t* want = pl_set_for(kind, audio);
+                cpu_set_t cur;
+                CPU_ZERO(&cur);
+                if (sched_getaffinity(tid, sizeof cur, &cur) == 0 && CPU_EQUAL(&cur, want)) continue;
+                if (sched_setaffinity(tid, sizeof *want, want) == 0 && kind != PK_NONE) {
+                    char b[96];
+                    fprintf(stderr, "[android] thread placement: %d '%s' %d re-placed -> cpu %s\n", tid,
+                            kPlaceKindName[kind], index, pl_cpus_str(want, b, sizeof b));
+                }
+            }
+            closedir(d);
+        }
+        sleep(2);
+        if (s_pl_schedstat && ++ss_tick >= 5) {
+            struct timespec t1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            pl_schedstat_report((double)(t1.tv_sec - ss_t0.tv_sec) + (double)(t1.tv_nsec - ss_t0.tv_nsec) / 1e9);
+            ss_t0 = t1;
+            ss_tick = 0;
+        }
+    }
+    return nullptr;
+}
+
+bool pl_env_on(const char* knob)
+{
+    const char* e = getenv(knob);
+    return e && *e && strcmp(e, "0") != 0;
+}
+
+/* infamous2_android_setup, after env.txt: the knobs and the cores. */
+void place_init()
+{
+    static const char* const kCpuKnobs[] = { "INFAMOUS2_MAIN_CPUS", "INFAMOUS2_RSX_CPUS", "INFAMOUS2_PRESENT_CPUS",
+                                             "INFAMOUS2_SPU_CPUS", "INFAMOUS2_PPU_CPUS", "INFAMOUS2_AUDIO_SPU",
+                                             "INFAMOUS2_AUDIO_SPU_CPUS", "INFAMOUS2_REST_CPUS" };
+    bool want = false;
+    for (const char* k : kCpuKnobs) if (const char* e = getenv(k); e && *e) want = true;
+    if (const char* e = getenv("INFAMOUS2_THREAD_PLACE"); e && *e) want = strcmp(e, "0") != 0;
+    s_pl_schedstat = pl_env_on("INFAMOUS2_SCHEDSTAT");
+    s_pl_adpf_main = pl_env_on("INFAMOUS2_ADPF_MAIN");
+    const bool nice = getenv("INFAMOUS2_MAIN_NICE") || getenv("INFAMOUS2_RSX_NICE") || getenv("INFAMOUS2_SPU_NICE");
+
+    if (want) {
+        long lo = 0, hi = 0;
+        int n = 0;
+        for (; n < kPlaceMaxCpus; n++) {
+            char path[96];
+            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", n);
+            FILE* f = fopen(path, "r");
+            if (!f) break;
+            if (fscanf(f, "%ld", &s_pl_freq[n]) != 1) s_pl_freq[n] = 0;
+            fclose(f);
+            if (!lo || s_pl_freq[n] < lo) lo = s_pl_freq[n];
+            if (s_pl_freq[n] > hi) hi = s_pl_freq[n];
+        }
+        s_pl_ncpu = n; s_pl_hi = hi; s_pl_lo = lo;
+        cpu_set_t prime;
+        CPU_ZERO(&prime); CPU_ZERO(&s_pl_rest); CPU_ZERO(&s_pl_slow); CPU_ZERO(&s_pl_main);
+        for (int i = 0; i < n; i++) {
+            if (s_pl_freq[i] == hi) CPU_SET(i, &prime); else CPU_SET(i, &s_pl_rest);
+            if (s_pl_freq[i] == lo) CPU_SET(i, &s_pl_slow); else CPU_SET(i, &s_pl_main);
+        }
+        if (n < 3 || lo == hi || CPU_COUNT(&s_pl_rest) < 2) {
+            fprintf(stderr, "[android] thread placement: not on this device (%d cores, %ld..%ld MHz)\n",
+                    n, lo / 1000, hi / 1000);
+        } else {
+            pl_parse_set("INFAMOUS2_MAIN_CPUS", &s_pl_main);
+            s_pl_have_rsx = pl_parse_set("INFAMOUS2_RSX_CPUS", &s_pl_rsx);
+            s_pl_have_present = pl_parse_set("INFAMOUS2_PRESENT_CPUS", &s_pl_present);
+            s_pl_have_spu = pl_parse_set("INFAMOUS2_SPU_CPUS", &s_pl_spu);
+            s_pl_have_ppu = pl_parse_set("INFAMOUS2_PPU_CPUS", &s_pl_ppu);
+            pl_parse_set("INFAMOUS2_REST_CPUS", &s_pl_rest);
+            if (const char* a = getenv("INFAMOUS2_AUDIO_SPU"); a && *a >= '0' && *a <= '9') {
+                s_pl_audio_spu = atoi(a);
+                s_pl_audio_cpus = s_pl_slow;
+                pl_parse_set("INFAMOUS2_AUDIO_SPU_CPUS", &s_pl_audio_cpus);
+            }
+            s_pl_place = true;
+            /* The line to look for in game-last.log: what each class got. */
+            char bp[64], bs[64], m[64], r[64], pr[64], sp[64], pp[64], au[64], re[64];
+            fprintf(stderr, "[android] thread placement: on, %d cores, prime cpu %s at %ld MHz, slow cpu %s at %ld MHz | "
+                            "main=%s rsx=%s%s present=%s%s spu=%s%s ppu=%s%s audio-spu=%s audio=%s rest=%s\n",
+                    n, pl_cpus_str(&prime, bp, sizeof bp), hi / 1000, pl_cpus_str(&s_pl_slow, bs, sizeof bs), lo / 1000,
+                    pl_cpus_str(&s_pl_main, m, sizeof m),
+                    pl_cpus_str(pl_set_for(PK_RSX, false), r, sizeof r), s_pl_have_rsx ? "" : "(rest)",
+                    pl_cpus_str(pl_set_for(PK_PRESENT, false), pr, sizeof pr), s_pl_have_present ? "" : "(rest)",
+                    pl_cpus_str(pl_set_for(PK_SPU, false), sp, sizeof sp), s_pl_have_spu ? "" : "(rest)",
+                    pl_cpus_str(pl_set_for(PK_PPU, false), pp, sizeof pp), s_pl_have_ppu ? "" : "(rest)",
+                    s_pl_audio_spu >= 0 ? pl_cpus_str(&s_pl_audio_cpus, au, sizeof au) : "-",
+                    pl_cpus_str(&s_pl_slow, bs, sizeof bs), pl_cpus_str(&s_pl_rest, re, sizeof re));
+        }
+    } else {
+        fprintf(stderr, "[android] thread placement: off (INFAMOUS2_THREAD_PLACE=1 or an INFAMOUS2_*_CPUS knob turns it on)\n");
+    }
+    s_pl_hooks = s_pl_place || s_pl_schedstat || nice || s_pl_adpf_main || pl_env_on("INFAMOUS2_THREAD_NAMES");
+    if (s_pl_hooks) {
+        pthread_t t;
+        if (pthread_create(&t, nullptr, pl_loop, nullptr) == 0) pthread_detach(t);
+    }
+}
+}  // namespace
+
+extern "C" void ps3_android_adpf_register_thread(int32_t tid);
+
+/* main.cpp: the guest's main PPU thread (the one ppu_run starts on). */
+extern "C" void infamous2_android_main_ppu_thread(void)
+{
+    if (!s_pl_hooks) return;
+    const int tid = pl_gettid();
+    {
+        std::lock_guard<std::mutex> lk(s_pl_mu);
+        pl_remember_locked(tid, PK_MAIN, 0);
+    }
+    prctl(PR_SET_NAME, "ppu main", 0, 0, 0);
+    pl_nice_self("INFAMOUS2_MAIN_NICE");
+    if (s_pl_adpf_main) ps3_android_adpf_register_thread((int32_t)tid);
+    pl_place(tid, PK_MAIN, 0);
+}
+
+/* main.cpp's frame_clock, before the backend starts: the thread that walks the
+ * FIFO and encodes the draws. Named before rsx_backend_init, so the present
+ * thread it starts there inherits the name (pl_note_thread looks for it). */
+extern "C" void infamous2_android_rsx_thread(void)
+{
+    if (!s_pl_hooks) return;
+    const int tid = pl_gettid();
+    {
+        std::lock_guard<std::mutex> lk(s_pl_mu);
+        pl_remember_locked(tid, PK_RSX, 0);
+    }
+    prctl(PR_SET_NAME, "rsx fifo", 0, 0, 0);
+    pl_nice_self("INFAMOUS2_RSX_NICE");
+    pl_place(tid, PK_RSX, 0);
+}
+
 /* runtime/platform/host_qos.h (weak there): an interactive thread starting. */
 extern "C" void ps3_android_adpf_register_thread(int32_t tid)
 {
     if (tid <= 0) return;
+    pl_note_thread((int)tid);   /* thread placement: off by default, then a flag test */
     std::lock_guard<std::mutex> lk(s_adpf_mu);
     if (s_adpf_shutdown) return;
     for (int i = 0; i < s_adpf_num_tids; i++)
@@ -330,6 +961,8 @@ extern "C" void ps3_android_adpf_frame(int64_t target_ns, int64_t actual_ns)
         if (rc != 0) { adpf_close_stale_locked("updateTargetWorkDuration", rc); return; }
         s_adpf_last_target_ns = target_ns;
     }
+    /* Every frame, even the ones the rate limit below holds back. */
+    if (s_adpf_actual_cpu) actual_ns = adpf_cpu_actual_locked(actual_ns, target_ns);
     if (actual_ns < kAdpfMinActualNs) actual_ns = kAdpfMinActualNs;
     else if (actual_ns > kAdpfMaxActualNs) actual_ns = kAdpfMaxActualNs;
     const int64_t now_ns = adpf_mono_ns();
@@ -349,6 +982,7 @@ static void adpf_reset_clock(void)
 {
     std::lock_guard<std::mutex> lk(s_adpf_mu);
     s_adpf_last_target_ns = s_adpf_last_report_ns = s_adpf_pending_max_ns = 0;
+    s_adpf_cpu_sample_ns = 0;   /* INFAMOUS2_ADPF_ACTUAL=cpu: start the samples over */
 }
 
 static void adpf_shutdown(void)
@@ -397,6 +1031,15 @@ void infamous2_android_setup(int* argc, char*** argv)
     printf("[android] root %s\n", s_root.c_str());
 
     read_env_file();
+    /* Thread placement on by default: the RSX frame thread alone on the prime
+     * core, the SPU and main PPU threads on the mid cores. Tablet (8s Gen 4),
+     * pier, two runs each: 20.5/20.8 fps against 19.5/18.6 with no placement,
+     * 18.4/19.0 with SPU+RSX on the fast cores, 17.3/18.0 with inFAMOUS 1's
+     * layout. env.txt with INFAMOUS2_THREAD_PLACE=0 turns it off. */
+    set_default("INFAMOUS2_RSX_CPUS", "prime");
+    set_default("INFAMOUS2_SPU_CPUS", "noslow");
+    set_default("INFAMOUS2_MAIN_CPUS", "noslow");
+    place_init();
 
     const std::string r = s_root;
     const std::string vfs = r + "/vfs";
@@ -427,12 +1070,12 @@ void infamous2_android_setup(int* argc, char*** argv)
      * env.txt with PS3RECOMP_ENG_GPU_LIGHT= (empty) puts both back on the SPUs. */
     set_default("PS3RECOMP_ENG_GPU_LIGHT", "07000B80:07384B80");
     set_default("PS3RECOMP_ENG_GPU_SSAO", "0F800000");
-    /* Objects drawn out to 80% of the PS3's distances (draw_distance.c): the
-     * SPU visibility work grows with the square of the distance. Tablet, at
-     * the pier: 12.0 fps at x1, 16.0 at x0.7, 16.7 at x0.5. Erik keeps it at
-     * 0.8-0.9 (below that the far scenery suffers). env.txt with
+    /* Objects drawn out to 90% of the PS3's distances (draw_distance.c): the
+     * SPU visibility work grows with the square of the distance. 0.9 is the
+     * lowest Erik accepts (draw_distance.c clamps there): the frame rate has
+     * to come from faster code, not a smaller world. env.txt with
      * PS3_DRAW_DISTANCE=1 gives the PS3's back. */
-    set_default("PS3_DRAW_DISTANCE", "0.8");
+    set_default("PS3_DRAW_DISTANCE", "0.9");
     /* PS3_ASPECT's HUD boundary (run.sh); read only with a wide aspect. */
     set_default("PS3_ASPECT_HUD_AFTER", "136d0d1989147bd8");
     set_default("PS3_VERBOSE", "0");
@@ -449,6 +1092,18 @@ void infamous2_android_setup(int* argc, char*** argv)
     set_default("PS3RECOMP_FULLSCREEN", "1");
     set_default("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
     set_default("VK_DRAW_BATCH", "1");
+    /* Draw batching and command recording as measured on the tablet (pier):
+     * index cache on, no sub-batch cap, 64 commands per secondary buffer,
+     * batches up to 16384 draws. 11.9 -> 14.8-15.1 fps together. */
+    set_default("VK_INDEX_CACHE", "1");
+    set_default("VK_SUB_BATCH_MAX", "0");
+    set_default("VK_SUB_CMDS", "64");
+    set_default("VK_DRAW_BATCH_MAX", "16384");
+    /* Framebuffer fetch for the G-buffer decals that read their own target
+     * (input attachments, raster-order access on Adreno): colour copies fall
+     * from ~131 to 3-4 a frame and render passes from ~351 to ~67, +15-18% fps,
+     * picture unchanged (video, flicker scan). env.txt VK_FBFETCH=0 = copies. */
+    set_default("VK_FBFETCH", "1");
     set_default("PS3RECOMP_RSX_PRESENT_THREAD", "1");
     set_default("PS3RECOMP_ENG_TEXHASH_BACKOFF", "3");
     /* No keyboard on a tablet: SDL controllers only. */
@@ -459,7 +1114,20 @@ void infamous2_android_setup(int* argc, char*** argv)
     /* The tablet's accelerometer is not a pad: SDL would list it as joystick 0. */
     SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
 
-    prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+    /* INFAMOUS2_TIMERSLACK_NS (from the inFAMOUS 1 port): the timer slack of
+     * this thread, which every thread the game starts from here on inherits
+     * (PR_SET_TIMERSLACK is per thread). Default 1000 = 1 us, as before; 0
+     * (or anything not a positive number) leaves the inherited value, the
+     * kernel's 50 us. A larger slack lets the kernel merge timer wakeups:
+     * longer idle periods, less heat. */
+    {
+        long slack = 1000;
+        if (const char* e = getenv("INFAMOUS2_TIMERSLACK_NS"); e && *e) slack = atol(e);
+        if (slack > 0) prctl(PR_SET_TIMERSLACK, (unsigned long)slack, 0, 0, 0);
+        if (slack != 1000)
+            fprintf(stderr, "[android] timer slack %ld ns (INFAMOUS2_TIMERSLACK_NS)%s\n", slack,
+                    slack > 0 ? "" : ": left as inherited");
+    }
     infamous2_android_set_turbo(1);
     atexit(android_perf_atexit);
     SDL_AddEventWatch(android_lifecycle_watch, nullptr);

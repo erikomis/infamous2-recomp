@@ -59,6 +59,9 @@ static inline int  infamous2_host_qos_enabled(void) { return 0; }
 /* infamous2_android.cpp: the ADPF session's threads, and each frame's time. */
 extern "C" void ps3_android_adpf_register_thread(int32_t tid);
 extern "C" void ps3_android_adpf_frame(int64_t target_ns, int64_t actual_ns);
+/* infamous2_android.cpp: thread placement (INFAMOUS2_*_CPUS; nothing unless set). */
+extern "C" void infamous2_android_main_ppu_thread(void);
+extern "C" void infamous2_android_rsx_thread(void);
 static inline void infamous2_host_qos_self(void) { ps3_android_adpf_register_thread((int32_t)gettid()); }
 #else
 static inline void infamous2_host_qos_self(void) {}
@@ -127,6 +130,12 @@ int      cellGcm_take_flip_pending(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
 unsigned cellGcm_flip_request_count(void);
 int      cellGcm_drain_sema_blocked(void);
+/* The toolkit's doorbell (libs/video/gcm_doorbell.h, PS3_GCM_DOORBELL=1): the
+ * loop's wait between passes. Weak, so an older toolkit still links and the
+ * loop sleeps as before. */
+#ifndef _WIN32
+__attribute__((weak)) void cellGcm_frameclock_wait(unsigned poll_us, unsigned until_tick_us);
+#endif
 }
 
 /* ---------------------------------------------------------------------------
@@ -268,6 +277,9 @@ static DWORD WINAPI frame_clock(LPVOID)
 {
     /* PS3_QOS=1: this thread walks the FIFO, encodes the draws and presents --
      * half of every frame. It starts at QOS_CLASS_DEFAULT like any pthread. */
+#if defined(__ANDROID__)
+    infamous2_android_rsx_thread();   /* before the backend starts its present thread */
+#endif
     infamous2_host_qos_self();
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "ps3recomp";
@@ -314,7 +326,14 @@ static DWORD WINAPI frame_clock(LPVOID)
 #ifdef _WIN32
             Sleep((DWORD)((us + 999) / 1000));
 #else
-            usleep((useconds_t)us);
+            /* PS3_GCM_DOORBELL=1: sleep until the guest gives the RSX
+             * something to do, or the next vblank tick, whichever is first
+             * (off, this is the usleep below). */
+            if (&cellGcm_frameclock_wait) {
+                const long long left = (long long)(next_tick - GetTickCount64());
+                cellGcm_frameclock_wait((unsigned)us, left > 0 ? (unsigned)left * 1000u : 0u);
+            } else
+                usleep((useconds_t)us);
 #endif
         }
         ULONGLONG now = GetTickCount64();
@@ -470,6 +489,7 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
 extern "C" void infamous2_gpu_light_install(void);   /* gpu_light.c */
 extern "C" void infamous2_gpu_ssao_install(void);    /* gpu_ssao.c */
 extern "C" void infamous2_edge_watch_install(void);  /* edge_watch.c (PS3_EDGE_WATCH) */
+extern "C" void infamous2_guest_waits_install(void); /* guest_waits.cpp (PS3_GUEST_WAIT_EVENT) */
 
 #ifdef __ANDROID__
 /* SDLActivity enters libmain.so through SDL_main (C linkage).
@@ -500,6 +520,7 @@ int main(int argc, char** argv)
     infamous2_gpu_light_install();
     infamous2_gpu_ssao_install();
     infamous2_edge_watch_install();
+    infamous2_guest_waits_install();
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
@@ -629,6 +650,7 @@ int main(int argc, char** argv)
         pthread_t th;
         auto body = [](void* a) -> void* {
             boot_args* b = (boot_args*)a;
+            infamous2_android_main_ppu_thread();   /* thread placement, if asked for */
             b->rc = ppu_run(b->entry, STACK_TOP);
             return nullptr;
         };

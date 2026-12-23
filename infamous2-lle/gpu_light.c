@@ -366,7 +366,58 @@ void light_skip_4578(spu_context* ctx)
     ctx->pc = 0x45E0; g_spu_trampoline_fn = LJ(000045E0); return;
 }
 
+/* ---- The job's SPU regions, out of the replacements' way -------------------
+ * spu_replace_function swaps a registry entry, and only a dispatch through
+ * the registry sees it. The job's SPU regions (spu/jobmod_c6e7383dc013_e5400/
+ * spu_regions.c) call each other as C functions: main()'s region runs
+ * 0x44C8 -> ... -> 0x4550 -> 0x4578 -> 0x62D0, and 0x62D0's region calls the
+ * tile callback 0x4AC8 from its dispatch switch. With the regions on, neither
+ * replacement above was ever reached: the whole SPU job ran again (tile walk,
+ * ~115k list elements of DMA and the pixel code, 0x41B0 -> 0x7448's loop at
+ * 0x74E8..0x77B4 being the hottest SPU code of the game), the engine never got
+ * a light list, so its light pass never ran and the composite sampled what the
+ * SPUs wrote -- lit from the two input copies that are no longer written back
+ * once the SSAO is on the GPU too.
+ *
+ * PS3_SPU_REGIONS_FUNCS (runtime/spu/spu_region.h) says which of an image's
+ * region hooks run. Leaving out main() and the tile routine (0x4000-0x5227)
+ * and the tile walk (0x62D0-0x69D7) sends those through the lifted code, whose
+ * transfers into 0x4578 and 0x4AC8 are registry dispatches; every other
+ * function of the job keeps its regions (0x5610/0x5640/0x5AC8/0x5748/0x9548,
+ * which light_skip_4578 calls, are leaves). The hooks read the variable on
+ * their first call, so this has to run before the SPUs do.
+ * PS3RECOMP_ENG_GPU_LIGHT_LEAN=0 leaves the regions alone (the behaviour
+ * before: the SPU job does everything). A PS3_SPU_REGIONS_FUNCS that already
+ * names this image is left as the user wrote it. */
+#define LIGHT_JOB_NAME    "jobmod_c6e7383dc013_e5400"
+#define LIGHT_JOB_REGIONS LIGHT_JOB_NAME ":5228-62CF,69D8-FFFFF"
 
+static int light_regions_stand_aside(void)
+{
+    const char* lean = getenv("PS3RECOMP_ENG_GPU_LIGHT_LEAN");
+    if (lean && lean[0] == '0' && !lean[1]) return 0;
+    const char* cur = getenv("PS3_SPU_REGIONS_FUNCS");
+    if (!cur || !*cur) return setenv("PS3_SPU_REGIONS_FUNCS", LIGHT_JOB_REGIONS, 1) == 0;
+    /* An entry is "<part of an image name>:<ranges>", entries apart by ';'. */
+    for (const char* p = cur; *p; ) {
+        const char* end = strchr(p, ';');
+        const size_t len = end ? (size_t)(end - p) : strlen(p);
+        const char* c = memchr(p, ':', len);
+        char t[64];
+        const size_t n = c ? ((size_t)(c - p) < sizeof t - 1 ? (size_t)(c - p) : sizeof t - 1) : 0;
+        memcpy(t, p, n); t[n] = 0;
+        if (n && strstr(LIGHT_JOB_NAME, t)) return 0;
+        if (!end) break;
+        p = end + 1;
+    }
+    const size_t need = strlen(cur) + sizeof LIGHT_JOB_REGIONS + 1;
+    char* v = (char*)malloc(need);
+    if (!v) return 0;
+    snprintf(v, need, "%s;%s", cur, LIGHT_JOB_REGIONS);
+    const int ok = setenv("PS3_SPU_REGIONS_FUNCS", v, 1) == 0;
+    free(v);
+    return ok;
+}
 
 void infamous2_gpu_light_install(void)
 {
@@ -396,4 +447,10 @@ void infamous2_gpu_light_install(void)
     }
     fprintf(stderr, "[gpu light] SPU light job's per-tile work %s (image %d, LS 0x%X)\n",
             s_spu_tile ? "kept, constants tapped" : "replaced", LIGHT_JOB_IMAGE, LIGHT_JOB_TILE);
+    if (light_regions_stand_aside())
+        fprintf(stderr, "[gpu light] the job's SPU regions for main() and the tile walk stand aside "
+                        "(PS3RECOMP_ENG_GPU_LIGHT_LEAN=0 keeps them)\n");
+    else
+        fprintf(stderr, "[gpu light] the job's SPU regions left as they are: with them on, the SPU "
+                        "job does the light itself\n");
 }

@@ -3,21 +3,24 @@
   "format": 1,
   "name": "inFAMOUS 2",
   "repo": "erikomis/infamous2-recomp",
-  "game": {
-    "kind": "folder",
-    "label": "Your own inFAMOUS 2 from the PlayStation Store (NPUA80638) with its 1.03 update, as RPCS3 installed it: the NPUA80638 folder in RPCS3's dev_hdd0/game. The licence (.rap) is found in RPCS3 on its own. The disc release (BCUS98125) doesn't work yet.",
-    "check": {
-      "file": "PARAM.SFO",
-      "ids": ["NPUA80638"]
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your own inFAMOUS 2 from the PlayStation Store (NPUA80638) with its 1.03 update, as RPCS3 installed it: the NPUA80638 folder in RPCS3's dev_hdd0/game. The licence (.rap) is found in RPCS3 on its own. The disc release (BCUS98125) doesn't work yet.",
+      "formats": [{ "type": "folder" }],
+      "check": {
+        "file": "PARAM.SFO",
+        "ids": ["NPUA80638"]
+      }
     }
-  },
+  ],
   "start": {
     "program": ["infamous2-recomp.app/Contents/MacOS/infamous2-launcher"],
-    "args": ["--play", "--game", "{game}"]
+    "args": ["--play", "--game", "{input:game}"]
   },
   "prepare": {
     "program": ["infamous2-recomp.app/Contents/MacOS/infamous2-launcher"],
-    "args": ["--prepare", "--game", "{game}"],
+    "args": ["--prepare", "--game", "{input:game}"],
     "label": "Building the game for your Mac from your copy (the first time takes 10 to 30 minutes and about 2 GB; macOS may ask once to install Apple's Command Line Tools, and missing build tools are installed with Homebrew)"
   },
   "config": [

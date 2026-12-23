@@ -9,6 +9,7 @@ import android.view.WindowManager;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
+import java.io.FileWriter;
 
 import org.libsdl.app.SDLActivity;
 
@@ -48,16 +49,28 @@ public class InfamousActivity extends SDLActivity {
     private void applySurfaceScale() {
         float scale = 1.0f;
         File env = new File(getFilesDir(), "env.txt");
+        StringBuilder keep = new StringBuilder();
+        boolean bench = false;
         try (BufferedReader r = new BufferedReader(new FileReader(env))) {
             String line;
             while ((line = r.readLine()) != null) {
-                line = line.trim();
-                if (line.startsWith("ANDROID_SURFACE_SCALE="))
-                    scale = Float.parseFloat(line.substring(22).trim());
-                else if (line.equals("ANDROID_BENCH_NO_TOUCH=1"))
-                    TouchPad.benchNoTouch = true;
+                String t = line.trim();
+                if (t.equals("ANDROID_BENCH_NO_TOUCH=1")) { bench = true; continue; }
+                keep.append(line).append('\n');
+                if (t.startsWith("ANDROID_SURFACE_SCALE="))
+                    scale = Float.parseFloat(t.substring(22).trim());
             }
         } catch (Exception ignored) {
+        }
+        /* ANDROID_BENCH_NO_TOUCH=1 (a benchmark run, so stray touches on the
+         * tablet do not move Cole): one launch only. The line is taken out of
+         * env.txt as soon as it is read, so a run that was cut short can never
+         * leave the on-screen controls dead for the player. */
+        if (bench) {
+            TouchPad.benchNoTouch = true;
+            try (FileWriter w = new FileWriter(env, false)) { w.write(keep.toString()); }
+            catch (Exception ignored) { }
+            Log.v("inFAMOUS2", "touch input off for this launch (ANDROID_BENCH_NO_TOUCH)");
         }
         if (!(scale >= 0.25f && scale < 1.0f) || mSurface == null) return;
         DisplayMetrics m = new DisplayMetrics();

@@ -23,9 +23,17 @@ stays on the lifted code, which has the guard.
 
 --restore puts back the spu_recomp.c of every hooked module from the backup
 directory and deletes its spu_regions.c/json.
+
+NATIVE: region functions that host code stands in for (spu_hle_cull.c). The
+region keeps its body under the name <region>_lifted and the region's own name
+becomes a call of the host function, which gets the region as its fallback. So
+every caller, the other regions and the hook alike, reaches the host code.
+--native-only does just that step on the spu_regions.c that are there (no
+toolkit needed); it is idempotent.
 """
 import argparse
 import ast
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -38,6 +46,52 @@ import sys
 # ~9 on the tablet (bisected 2026-12-19 with PS3_SPU_REGIONS_ONLY; still so
 # after the per-hook constant checks and the fall-through live-out fix).
 SKIP_MODULES = ("e6fe749031f8",)
+
+
+# Host code for whole region functions. "code": (lo, hi, sha1) of the image bytes the host code was written from;
+# a module whose bytes differ keeps its regions.
+NATIVE = {
+    "jobmod_867e5d2348b3_e2898": {
+        "code": ((0x4030, 0x41C8, "fbd29bff6d4e381415f494fff6c8621aaebee942"),      # the visibility test
+                 (0x6220, 0x6500, "3ad8f7f9bffc3a0b2922aff6e15d00c9d04f66b7"),      # box against the plane tree
+                 (0x6650, 0x6820, "4cf3f5bd646bce114d61e20dead6504541796c0f"),      # box through a matrix; box unpack
+                 (0x6B60, 0x6B80, "51e584e0184c0a05c8a80ef9c8099c3f24181352")),     # two shuffle patterns
+        "funcs": {0x4030: "inf2_spu_hle_cull_4030", 0x66F8: "inf2_spu_hle_cull_66f8"},
+    },
+}
+NATIVE_BASE = 0x4000            # lift_jobmods.BASE
+
+
+def native(regc, name, raw):
+    """Put the host functions of NATIVE[name] in front of their regions. Returns how many are in place."""
+    spec = NATIVE.get(name)
+    if not spec or not regc.exists():
+        return 0
+    for lo, hi, sha in spec["code"]:
+        if hashlib.sha1(raw[lo - NATIVE_BASE:hi - NATIVE_BASE]).hexdigest() != sha:
+            print(f"{name}: code at 0x{lo:X} is not what the host code was written from; regions kept")
+            return 0
+    src = regc.read_text()
+    n = 0
+    for addr, sym in sorted(spec["funcs"].items()):
+        fn = f"{name}_region_{addr:05X}"
+        args = "(spu_context* ctx, uint8_t* ls, uint32_t csr)"
+        if f"static uint32_t {fn}_lifted{args}\n{{" in src:
+            n += 1
+            continue
+        head = f"static uint32_t {fn}{args}\n{{"
+        i = src.find(head)
+        if i < 0:
+            raise SystemExit(f"{name}: no region for 0x{addr:X} to put {sym} in front of")
+        wrap = (f"/* apply_spu_regions.py (NATIVE): host code for this function; the region below is its fallback */\n"
+                f"uint32_t {sym}(spu_context* ctx, uint8_t* ls, uint32_t csr, uint32_t (*lifted)(spu_context*, uint8_t*, uint32_t));\n"
+                f"static uint32_t {fn}_lifted{args};\n"
+                f"static uint32_t {fn}{args}\n{{\n    return {sym}(ctx, ls, csr, {fn}_lifted);\n}}\n"
+                f"static uint32_t {fn}_lifted{args}\n{{")
+        src = src[:i] + wrap + src[i + len(head):]
+        n += 1
+    regc.write_text(src)
+    return n
 
 
 def rebuild_consts(path):
@@ -80,15 +134,25 @@ def hook(srcc, prefix, report):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--toolkit", required=True, type=Path)
-    ap.add_argument("--backup", required=True, type=Path, help="where the unhooked spu_recomp.c files go")
+    ap.add_argument("--toolkit", type=Path)
+    ap.add_argument("--backup", type=Path, help="where the unhooked spu_recomp.c files go")
+    ap.add_argument("--native-only", action="store_true", help="only put the NATIVE host functions into the spu_regions.c that exist")
     ap.add_argument("--only", default="", help="comma-separated module-name substrings")
     ap.add_argument("--restore", action="store_true")
     a = ap.parse_args()
-    toolkit = a.toolkit.resolve()
     root = Path(__file__).resolve().parents[1]
     spu = root / "spu"
     only = [s for s in a.only.split(",") if s]
+
+    if a.native_only:
+        for name in sorted(NATIVE):
+            b = spu / "jobmods" / (name + ".bin")
+            if b.exists() and not (only and not any(s in name for s in only)):
+                print(f"{name}: {native(spu / name / 'spu_regions.c', name, b.read_bytes())} host function(s)")
+        return
+    if not a.toolkit or not a.backup:
+        ap.error("--toolkit and --backup are required")
+    toolkit = a.toolkit.resolve()
 
     if a.restore:
         for b in sorted(a.backup.glob("*/spu_recomp.c")):
@@ -141,7 +205,8 @@ def main():
         head = r.stdout.splitlines()[0] if r.stdout else ""
         n = hook(srcc, name + "_", rep)
         total += n
-        print(f"{name}: {head.split(': ', 1)[-1]}; {n} hooks")
+        nat = native(out, name, raw)
+        print(f"{name}: {head.split(': ', 1)[-1]}; {n} hooks" + (f"; {nat} host function(s)" if nat else ""))
     print(f"total: {total} hooks")
 
 

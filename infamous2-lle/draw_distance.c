@@ -13,10 +13,10 @@
  * entry 0 and the last ("always") stay. The SPU work grows with the square
  * of the distance, so on a phone this is the frame rate:
  *
- *   PS3_DRAW_DISTANCE=<0.5-4>       the factor (1 = the PS3's); unset: 1
- *   PS3_DRAW_DISTANCE_PCT=<50-400>  in PS3_TOGGLE_FILE: the same, live
+ *   PS3_DRAW_DISTANCE=<0.9-4>       the factor (1 = the PS3's); unset: 1
+ *   PS3_DRAW_DISTANCE_PCT=<90-400>  in PS3_TOGGLE_FILE: the same, live
  *   PS3_DRAW_DISTANCE_AUTO=<fps>    hold that frame rate, the factor moving
- *                                   between PS3_DRAW_DISTANCE_MIN (0.5) and
+ *                                   between PS3_DRAW_DISTANCE_MIN (0.9) and
  *                                   PS3_DRAW_DISTANCE (1)
  */
 #include <float.h>
@@ -36,15 +36,16 @@ extern uint8_t* vm_base;
 static const float dd_stock[DD_CLASSES] = { 0.0f, 400.0f, 750.0f, 1500.0f, 3500.0f, 6000.0f, 15000.0f, FLT_MAX };
 
 /* The factor from the environment: 1 when unset or not a number, clamped
- * to [0.5, 4] (below 0.5 the pop-in is too near; past 4 the SPU job's work,
- * which grows with the square of it, is too much). */
+ * to [0.9, 4]. The floor is Erik's rule: frame rate comes from making the
+ * code faster, not from cutting the game's draw distance below 90%. Past 4
+ * the SPU job's work, which grows with the square of it, is too much. */
 static float dd_factor(const char* e)
 {
     if (!e || !*e) return 1.0f;
     char* end = NULL;
     const float f = strtof(e, &end);
     if (end == e || !(f == f)) return 1.0f;
-    return f < 0.5f ? 0.5f : f > 4.0f ? 4.0f : f;
+    return f < 0.9f ? 0.9f : f > 4.0f ? 4.0f : f;
 }
 
 /* Class i of the table at `factor`: 0 and the last ("always") unchanged. */
@@ -92,7 +93,7 @@ static int dd_apply(float factor)
  * not built yet); then, about twice a second, PS3_DRAW_DISTANCE_PCT from
  * PS3_TOGGLE_FILE (100 = the PS3's) changes it live, for A/B on one scene. */
 /* PS3_DRAW_DISTANCE_AUTO=<fps>: hold that frame rate by moving the factor
- * between PS3_DRAW_DISTANCE_MIN (default 0.5) and PS3_DRAW_DISTANCE (default
+ * between PS3_DRAW_DISTANCE_MIN (default 0.9) and PS3_DRAW_DISTANCE (default
  * 1): the visibility job's SPU work grows with the square of the distance, and
  * on a phone that is the frame. Once a second: below the target the factor
  * drops 0.1, well above it climbs back 0.05 -- pop-in only while it is needed. */
@@ -120,7 +121,7 @@ void infamous2_draw_distance_frame(void)
         if (a && *a && atof(a) > 0) {
             auto_fps = (float)atof(a);
             auto_hi = want;
-            auto_lo = dd_factor(getenv("PS3_DRAW_DISTANCE_MIN") ? getenv("PS3_DRAW_DISTANCE_MIN") : "0.5");
+            auto_lo = dd_factor(getenv("PS3_DRAW_DISTANCE_MIN") ? getenv("PS3_DRAW_DISTANCE_MIN") : "0.9");
             if (auto_lo > auto_hi) auto_lo = auto_hi;
             auto_t0 = dd_now();
             fprintf(stderr, "[draw distance] auto: hold %.1f fps with x%.2f .. x%.2f\n",

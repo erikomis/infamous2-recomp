@@ -66,6 +66,17 @@ endif()
 list(LENGTH RECOMP_SOURCES RECOMP_SOURCE_COUNT)
 message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 
+# PORT_CV_SKIP_IDLE_SIGNAL: the Win32-style condition variables of the runtime
+# (runtime/platform/win32_compat.h) skip pthread_cond_signal/broadcast when no
+# thread waits -- on Android bionic issues a futex syscall for each one even
+# then. Set before the toolkit is added so every target sees it; a translation
+# unit without it only signals as before (the waiter count is always kept).
+option(PORT_CV_SKIP_IDLE_SIGNAL "Runtime condition variables: no signal syscall when nobody waits" OFF)
+if(PORT_CV_SKIP_IDLE_SIGNAL)
+    add_compile_definitions(PS3_CV_SKIP_IDLE_SIGNAL)
+    message(STATUS "Condition vars:  skip the signal when nobody waits (PS3_CV_SKIP_IDLE_SIGNAL)")
+endif()
+
 # ---------------------------------------------------------------------------
 # ps3recomp runtime library
 # ---------------------------------------------------------------------------
@@ -205,6 +216,7 @@ set(INFAMOUS2_PORT_SOURCES
     draw_distance.c
     game_clock.c
     heartbeat.c
+    guest_waits.cpp
     game_patches.cpp
     ssao_gpu.c
     ${LLE_SOURCES}
@@ -274,6 +286,41 @@ if(SPU_SOURCES)
         set_property(SOURCE ${_approx_srcs} APPEND PROPERTY COMPILE_DEFINITIONS SPU_APPROX_FLOAT)
         message(STATUS "SPU float:       approximate (host rounding) in ${_approx_n} of ${SPU_IMAGE_COUNT} images")
     endif()
+    # PORT_SPU_LS_NO_DIAG: the lifted SPU code (and the runtime's own LS accessors)
+    # without the LS debug gate -- one load, test and branch at every local-store
+    # access of the non-region lifted functions (runtime/spu/spu_context.h,
+    # SPU_LS_NO_DIAG). SPU_LS_WATCH, SPU_LS_LOWREAD, SPU_SMC_WATCH and
+    # SPU_WWS_PROBES do nothing in such a build (it says so at start-up when one
+    # is set). On by default in the Android image (all three below were in
+    # the builds measured on the tablet), off on the desktop.
+    if(ANDROID)
+        set(_port_spu_android_default ON)
+    else()
+        set(_port_spu_android_default OFF)
+    endif()
+    option(PORT_SPU_LS_NO_DIAG "Lifted SPU code without the LS debug gate (SPU_LS_WATCH & co. compiled out)" ${_port_spu_android_default})
+    if(PORT_SPU_LS_NO_DIAG)
+        set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SPU_LS_NO_DIAG)
+        target_compile_definitions(ps3recomp_runtime PRIVATE SPU_LS_NO_DIAG)
+        message(STATUS "SPU LS access:   no debug gate (SPU_LS_NO_DIAG)")
+    endif()
+    # PORT_SPU_QBYI_EXT: word-aligned spu_rotqbyi/spu_shlqbyi as one EXT, and
+    # "rotqbyi rt, ra, 0" (the register move) as nothing (spu_helpers.h,
+    # SPU_QBYI_EXT; bit-identical, tests/test_spu_qbyi_ext.c). ARM64 only.
+    option(PORT_SPU_QBYI_EXT "Lifted SPU code: word-aligned quadword byte shifts/rotates as EXT" ${_port_spu_android_default})
+    if(PORT_SPU_QBYI_EXT AND SPU_LIFTED)
+        set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SPU_QBYI_EXT)
+        message(STATUS "SPU qbyi:        EXT for word-aligned counts (SPU_QBYI_EXT)")
+    endif()
+    # PORT_SPU_OMIT_FP: the lifted SPU sources without a frame pointer (x29 is
+    # one more register in functions that keep many SPU registers live; a
+    # frame-pointer profile, simpleperf --call-graph fp, then loses their
+    # callers). Not MSVC.
+    option(PORT_SPU_OMIT_FP "Lifted SPU code: -fomit-frame-pointer" ${_port_spu_android_default})
+    if(PORT_SPU_OMIT_FP AND SPU_SOURCES AND (NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+        set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-fomit-frame-pointer")
+        message(STATUS "SPU frames:      no frame pointer")
+    endif()
 endif()
 
 # SPU regions (tools/apply_spu_regions.py, from the inFAMOUS 1 port): the job
@@ -294,8 +341,18 @@ if(PORT_ENABLE_SPU)
         set_source_files_properties(${SPU_REGION_SOURCES} PROPERTIES
             INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
             COMPILE_OPTIONS "-O2;-frounding-math;-ffp-contract=off")
+        # spu_hle_cull.c: host code for two whole functions of the visibility job
+        # (jobmod_867e5d2348b3: the box unpack and the box-against-plane-tree
+        # test). tools/apply_spu_regions.py (NATIVE) puts a call of it in front
+        # of those two regions, so it must be linked whenever the regions are;
+        # it is the regions' arithmetic and takes their flags.
+        # PS3_SPU_HLE_CULL=0 at run time leaves the regions' own code.
+        target_sources(${PROJECT_NAME} PRIVATE spu_hle_cull.c)
+        set_source_files_properties(spu_hle_cull.c PROPERTIES
+            INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
+            COMPILE_OPTIONS "-O2;-frounding-math;-ffp-contract=off")
         if(PORT_SPU_REGIONS AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$|^armv8")
-            set_property(SOURCE ${SPU_REGION_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SPU_REGIONS_NEON)
+            set_property(SOURCE ${SPU_REGION_SOURCES} spu_hle_cull.c APPEND PROPERTY COMPILE_DEFINITIONS SPU_REGIONS_NEON)
             message(STATUS "SPU regions:     ${SPU_REGION_COUNT} image(s), NEON")
         else()
             message(STATUS "SPU regions:     ${SPU_REGION_COUNT} image(s), off (hooks return 0)")
