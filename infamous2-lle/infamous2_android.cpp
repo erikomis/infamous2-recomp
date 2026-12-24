@@ -1111,6 +1111,12 @@ void infamous2_android_setup(int* argc, char*** argv)
      * a walking run 6.8 fps); at 3072 at most ~9, worst 5 s 11-13 fps, RSS
      * about the same. env.txt PS3RECOMP_ENG_TEXCACHE=1024 = engine default. */
     set_default("PS3RECOMP_ENG_TEXCACHE", "3072");
+    /* A 1200-row swapchain: the 720p frame is scaled up by the display
+     * hardware instead of being blitted into a 3504x2190 one each frame and
+     * read back by the compositor. The game still renders 720p. Walking runs:
+     * ~18.0 vs ~17.2 fps, picture clean (video, flicker scan).
+     * env.txt PS3RECOMP_VK_SWAPCHAIN_MAX_H=0 = the window's size. */
+    set_default("PS3RECOMP_VK_SWAPCHAIN_MAX_H", "1200");
     /* No keyboard on a tablet: SDL controllers only. */
     set_default("PAD_NO_KEYBOARD", "1");
 
