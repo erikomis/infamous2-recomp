@@ -1064,6 +1064,13 @@ void infamous2_android_setup(int* argc, char*** argv)
     set_default("GCM_SEMA_ACQUIRE", "1");
     set_default("GCM_SEMA_ACQUIRE_MS", "200");
     set_default("GCM_PARK_GRACE_MS", "1000");
+    /* PPU stores into a line an SPU has reserved take no stripe lock (PUTLLC
+     * commits with 16-byte compare-and-swaps instead), and indirect calls the
+     * table resolves skip the dispatcher's diagnostics. Both are part of every
+     * tablet build measured since 2026-12-24. env.txt PS3_COH_LOCKFREE=0 /
+     * PS3_ICALL_FAST=0 = the old paths. */
+    set_default("PS3_COH_LOCKFREE", "1");
+    set_default("PS3_ICALL_FAST", "1");
     /* The SPU light and SSAO jobs as GPU passes (run.sh's defaults): the
      * Vulkan backend's light_pass/ssao_pass, the Metal ones' shaders in HLSL.
      * On the SPU threads they were most of a frame's CPU time on the tablet.
@@ -1096,9 +1103,27 @@ void infamous2_android_setup(int* argc, char*** argv)
      * index cache on, no sub-batch cap, 64 commands per secondary buffer,
      * batches up to 16384 draws. 11.9 -> 14.8-15.1 fps together. */
     set_default("VK_INDEX_CACHE", "1");
-    set_default("VK_SUB_BATCH_MAX", "0");
     set_default("VK_SUB_CMDS", "64");
     set_default("VK_DRAW_BATCH_MAX", "16384");
+    /* The submit side: a draw takes only the bytes it writes of the uniform
+     * ring (VK_EB_UB_PACK), so a walking frame no longer fills the 32 MB ring
+     * (each full ring was a flush that waits for the GPU), and sub-buffers of
+     * 2048 draws are submitted without a fence wait, held back to the end of
+     * a merged pass (VK_SUB_PASS_ALIGN). Fence waits 7.8 -> 3.2 ms a frame, ring fulls
+     * 1.0 -> 0. env.txt VK_SUB_BATCH_MAX=0 and VK_EB_UB_PACK=0 = as before. */
+    set_default("VK_SUB_BATCH_MAX", "2048");
+    set_default("VK_SUB_PASS_ALIGN", "4");
+    set_default("VK_EB_UB_PACK", "1");
+    /* RSX thread CPU per draw (walking, A/B inside one run): resident vertex
+     * and index cache entries checked with a sampled hash and the full one
+     * every 8th frame (58.6 M sampled checks against the full hash: 0
+     * missed), an index-cache hit writing only the reference the fetch plan
+     * reads, and texture units decoded only when their registers moved
+     * (17.8 M draws verified, 0 mismatches). Together with the submit side:
+     * -5.3% RSX CPU per draw, +4.5% fps. Each one =0 in env.txt is the old path. */
+    set_default("PS3RECOMP_ENG_VC_SPARSE", "1");
+    set_default("PS3RECOMP_ENG_LAZY_REFS", "1");
+    set_default("PS3RECOMP_ENG_TEX_WGEN", "1");
     /* Framebuffer fetch for the G-buffer decals that read their own target
      * (input attachments, raster-order access on Adreno): colour copies fall
      * from ~131 to 3-4 a frame and render passes from ~351 to ~67, +15-18% fps,
