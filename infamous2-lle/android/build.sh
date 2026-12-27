@@ -9,12 +9,19 @@
 #   BUILD_TARGET=ps3recomp_runtime ...   build just that target
 #   BUILD_JOBS=n                   parallel compiles (default 4)
 #
-# It needs the Mac build's lift first (recompiled/, spu/, lle/, lle_spu/):
-# the lifted C is the same on every platform, only the compile is new.
+# It needs the Mac build's lift first (recompiled/, spu/, lle/, lle_spu/).
+# The lifted C is the same on every platform; this build runs its own passes
+# over it for the compile (android/liftopt.sh: trampoline in the context,
+# cheaper guest memory accesses, direct tail calls, SPU registers in locals)
+# and takes them out again when it ends, so the Mac build's sources are
+# untouched. A tree something else already transformed is built as it is.
 #
 #   PS3RECOMP_DIR      the patched toolkit (default ../ps3recomp-fork)
 #   ANDROID_NDK        the NDK (default: $ANDROID_NDK_HOME, else the newest
 #                      $ANDROID_HOME/ndk/*); tested with r29
+#   INFAMOUS2_ANDROID_FLAGS  compiler flags of the whole build (default
+#                      -march=armv8.2-a -mtune=cortex-x4 -DPPU_TRAMP_CTX
+#                      -DPPU_DSO_LOCAL; the two defines go with liftopt.sh)
 #   INFAMOUS2_ANDROID_SRC  SDL2 2.32 and glslang 15 source trees, SPIRV-Tools
 #                      and SPIRV-Headers in glslang's External/ (default
 #                      ~/Library/Application Support/infamous2-recomp/deps/android/src)
@@ -31,6 +38,7 @@ JOBS=${BUILD_JOBS:-4}
 TARGET=${BUILD_TARGET:-Infamous2Recomp}
 SRC=${INFAMOUS2_ANDROID_SRC:-$HOME/Library/Application Support/infamous2-recomp/deps/android/src}
 PY=${PY:-$(command -v python3.12 || command -v python3)}
+FLAGS=${INFAMOUS2_ANDROID_FLAGS:--march=armv8.2-a -mtune=cortex-x4 -DPPU_TRAMP_CTX -DPPU_DSO_LOCAL}
 SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/homebrew/share/android-commandlinetools}}
 
 refuse() { print -u2 "android build: REFUSED: $*"; exit 2; }
@@ -54,7 +62,16 @@ if ! mkdir "$LOCK" 2>/dev/null; then
     rm -rf "$LOCK"; mkdir "$LOCK" || refuse "cannot take $LOCK"
 fi
 echo $$ > "$LOCK/pid"
-trap 'rm -rf "$LOCK"' EXIT
+lifted=
+cleanup() {
+    if [ -n "$lifted" ]; then
+        "$here/liftopt.sh" revert "$R" >> "$ABUILD/liftopt.log" 2>&1 \
+            || print -u2 "android build: the lifted sources were NOT restored (see $ABUILD/liftopt.log; android/liftopt.sh revert)"
+    fi
+    rm -rf "$LOCK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 if [ ! -f "$ABUILD/build.ninja" ] || [ "$1" = "--configure" ]; then
     echo "android build: configuring $ABUILD"
@@ -67,6 +84,7 @@ if [ ! -f "$ABUILD/build.ninja" ] || [ "$1" = "--configure" ]; then
         -DANDROID_STL=c++_shared \
         -DCMAKE_BUILD_TYPE=Release \
         -DPS3RECOMP_DIR="$TK" \
+        "-DCMAKE_C_FLAGS=$FLAGS" "-DCMAKE_CXX_FLAGS=$FLAGS" -DPORT_CV_SKIP_IDLE_SIGNAL=ON \
         -DRECOMP_DIR="$R/recompiled" -DSPU_DIR="$R/spu" -DFIRMWARE_SPU_DIR="$R/lle_spu" \
         -DINFAMOUS2_SDL2_SOURCE="$SDL2" -DINFAMOUS2_GLSLANG_SOURCE="$GLSLANG" \
         -DPython3_EXECUTABLE="$PY" \
@@ -75,6 +93,29 @@ if [ ! -f "$ABUILD/build.ninja" ] || [ "$1" = "--configure" ]; then
     grep -E "SDL2:|Vulkan:|Shaders:|Lifted|HLE NID|Firmware" "$ABUILD/configure.log"
     [ "$1" = "--configure" ] && exit 0
 fi
+
+# A build directory configured before the lifted sources kept the trampoline
+# in the context: the runtime and the lifted code must agree on it.
+if ! grep -q '^CMAKE_CXX_FLAGS:.*-DPPU_TRAMP_CTX' "$ABUILD/CMakeCache.txt" \
+   || ! grep -q '^CMAKE_C_FLAGS:.*-DPPU_TRAMP_CTX' "$ABUILD/CMakeCache.txt"; then
+    echo "android build: reconfiguring $ABUILD with $FLAGS"
+    cmake -S "$here" -B "$ABUILD" "-DCMAKE_C_FLAGS=$FLAGS" "-DCMAKE_CXX_FLAGS=$FLAGS" -DPORT_CV_SKIP_IDLE_SIGNAL=ON \
+        > "$ABUILD/configure.log" 2>&1 || { tail -30 "$ABUILD/configure.log"; exit 1; }
+fi
+
+# The lifted sources as this build compiles them (see the header).
+case $("$here/liftopt.sh" status "$R") in
+"applied (by this script)")
+    echo "android build: an earlier build left the lifted sources transformed: restoring them first"
+    "$here/liftopt.sh" revert "$R" > "$ABUILD/liftopt.log" 2>&1 || { tail -5 "$ABUILD/liftopt.log"; exit 1; }
+    ;&
+plain)
+    PS3RECOMP_DIR="$TK" PY="$PY" "$here/liftopt.sh" apply "$R" >> "$ABUILD/liftopt.log" 2>&1 \
+        || { tail -5 "$ABUILD/liftopt.log"; exit 1; }
+    lifted=1
+    tail -1 "$ABUILD/liftopt.log" ;;
+*)  echo "android build: the lifted sources are already transformed: built as they are" ;;
+esac
 
 cd "$ABUILD" || exit 2
 log=$ABUILD/build-last.log

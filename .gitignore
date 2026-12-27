@@ -21,6 +21,10 @@ build/
 /ps3recomp-pr/
 /ps3recomp-up/
 
+# The Android build's passes over the lifted sources (android/liftopt.sh)
+.reglocals_orig/
+.liftopt_applied
+
 # Python bytecode (carries absolute build paths)
 __pycache__/
 *.pyc

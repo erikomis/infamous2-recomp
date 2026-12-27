@@ -66,6 +66,16 @@ endif()
 list(LENGTH RECOMP_SOURCES RECOMP_SOURCE_COUNT)
 message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 
+# The Android build compiles the lifted sources with its own passes applied
+# in place (android/liftopt.sh) and takes them out when it ends. A tree left
+# transformed (a build that was killed) must not be compiled by another
+# build: its lifted code keeps the trampoline where this runtime does not look.
+if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.liftopt_applied")
+    message(FATAL_ERROR
+        "The lifted sources still carry the Android build's passes. Run "
+        "android/liftopt.sh revert, then configure again.")
+endif()
+
 # PORT_CV_SKIP_IDLE_SIGNAL: the Win32-style condition variables of the runtime
 # (runtime/platform/win32_compat.h) skip pthread_cond_signal/broadcast when no
 # thread waits -- on Android bionic issues a futex syscall for each one even
