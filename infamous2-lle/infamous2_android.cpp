@@ -1149,8 +1149,18 @@ void infamous2_android_setup(int* argc, char*** argv)
      * ~18.0 vs ~17.2 fps, picture clean (video, flicker scan).
      * env.txt PS3RECOMP_VK_SWAPCHAIN_MAX_H=0 = the window's size. */
     set_default("PS3RECOMP_VK_SWAPCHAIN_MAX_H", "1200");
-    /* No keyboard on a tablet: SDL controllers only. */
+    /* No keyboard on a tablet: SDL controllers only. Disable libusb HIDAPI
+     * enumeration to avoid periodic ~470 ms controller-lock hitches. */
     set_default("PAD_NO_KEYBOARD", "1");
+    set_default("SDL_HIDAPI_LIBUSB", "0");
+    /* Thermal defaults for sustained Android play without throttling:
+     *   - ADPF reports busiest-thread CPU work instead of wall time (avoids
+     *     pinning all cores at max voltage when below 30 fps);
+     *   - Adreno idle power control stays enabled (set =1 in env.txt to force);
+     *   - 50 us timer slack lets the kernel coalesce wakeups. */
+    set_default("INFAMOUS2_ADPF_ACTUAL", "cpu");
+    set_default("INFAMOUS2_ADRENO_TURBO", "0");
+    set_default("INFAMOUS2_TIMERSLACK_NS", "50000");
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
@@ -1164,12 +1174,11 @@ void infamous2_android_setup(int* argc, char*** argv)
      * kernel's 50 us. A larger slack lets the kernel merge timer wakeups:
      * longer idle periods, less heat. */
     {
-        long slack = 1000;
+        long slack = 50000;
         if (const char* e = getenv("INFAMOUS2_TIMERSLACK_NS"); e && *e) slack = atol(e);
         if (slack > 0) prctl(PR_SET_TIMERSLACK, (unsigned long)slack, 0, 0, 0);
-        if (slack != 1000)
-            fprintf(stderr, "[android] timer slack %ld ns (INFAMOUS2_TIMERSLACK_NS)%s\n", slack,
-                    slack > 0 ? "" : ": left as inherited");
+        fprintf(stderr, "[android] timer slack %ld ns (INFAMOUS2_TIMERSLACK_NS)%s\n", slack,
+                slack > 0 ? "" : ": left as inherited");
     }
     infamous2_android_set_turbo(1);
     atexit(android_perf_atexit);

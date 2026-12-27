@@ -7153,7 +7153,7 @@ index 3d8a1c92..70546adf 100644
  #ifdef __cplusplus
  }
 diff --git a/libs/system/sysPrxForUser.c b/libs/system/sysPrxForUser.c
-index d2db25f9..2321d8d9 100644
+index d2db25f9..2da845a0 100644
 --- a/libs/system/sysPrxForUser.c
 +++ b/libs/system/sysPrxForUser.c
 @@ -7,6 +7,7 @@
@@ -7164,6 +7164,15 @@ index d2db25f9..2321d8d9 100644
  #include <ps3emu/guest_call.h>
  #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32: translate + byte-swap */
  #include <stdio.h>
+@@ -384,7 +385,7 @@ static s32 lwmutex_register_locked(sys_lwmutex_t_hle* lwmutex,
+ #endif
+ 
+             memset(lwmutex, 0, sizeof(*lwmutex));
+-            lwmutex->sleep_queue = slot + 1; /* 1-based ID */
++            __atomic_store_n(&lwmutex->sleep_queue, slot + 1, __ATOMIC_RELEASE); /* 1-based ID */
+             s_lwmutex_next = (slot + 1) % MAX_LWMUTEX;
+             return CELL_OK;
+         }
 @@ -424,7 +425,7 @@ s32 sys_ppu_thread_once(u32 once_ctrl_ea, u32 init_opd)
  
      if (first && init_opd && g_ps3_guest_caller) {
@@ -7173,7 +7182,21 @@ index d2db25f9..2321d8d9 100644
              printf("[sysPrxForUser] sys_ppu_thread_once: running init 0x%08X"
                     " (ctrl 0x%08X)\n", init_opd, once_ctrl_ea);
          g_ps3_guest_caller(init_opd, 0, 0, 0, 0, 0, 0, 0, 0);
-@@ -833,7 +834,7 @@ static u32 yz_heap_alloc(u32 size, u32 align)
+@@ -446,8 +447,12 @@ s32 sys_lwmutex_create(sys_lwmutex_t_hle* lwmutex, const sys_lwmutex_attribute_t
+ /* Match the existing game runtime's static-initializer support. Such a
+  * mutex has flags in attribute but has never called the create import.
+  * Serialize the first use so competing threads share one host mutex. */
+-static s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex)
++static inline s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex)
+ {
++    /* Fast path: avoid acquiring the global slot_lock() on every single
++     * sys_lwmutex_lock / trylock once the mutex is registered (99.999%+). */
++    if (__builtin_expect(__atomic_load_n(&lwmutex->sleep_queue, __ATOMIC_ACQUIRE) != 0, 1))
++        return CELL_OK;
+     slot_lock();
+     s32 rc = CELL_OK;
+     if (!lwmutex->sleep_queue) {
+@@ -833,7 +838,7 @@ static u32 yz_heap_alloc(u32 size, u32 align)
      u32 user = (raw + 16 + align - 1) & ~(align - 1);
      { static int dbg = -1;
        if (dbg < 0) dbg = getenv("SYS_HEAP_DBG") ? 1 : 0;
@@ -7182,7 +7205,7 @@ index d2db25f9..2321d8d9 100644
            fprintf(stderr, "[heap] alloc size=%u align=%u -> 0x%08X (raw 0x%08X, bin %u)%c",
                    size, align, user, raw, b, 10); } }
      vm_write32(user - 4,  user - raw);
-@@ -852,7 +853,7 @@ static void yz_heap_free(u32 user)
+@@ -852,7 +857,7 @@ static void yz_heap_free(u32 user)
      u32 raw = user - off;
      { static int dbg = -1;
        if (dbg < 0) dbg = getenv("SYS_HEAP_DBG") ? 1 : 0;
@@ -13323,7 +13346,7 @@ index 176efc44..446f2e3e 100644
  /* ---- decoded state getters -------------------------------------------- */
  
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index 9a76e67b..0bdf3729 100644
+index 9a76e67b..dffccfaa 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
 @@ -1,3 +1,8 @@
@@ -13647,6 +13670,15 @@ index 9a76e67b..0bdf3729 100644
  
      rsx_vertex_layout_plan layout;
      rsx_vertex_fetch_plan fetch_plan;
+@@ -233,7 +469,7 @@ static const u8* eng_guest_ptr(void* user, u32 location, u32 offset,
+     return vm_base + ea;
+ }
+ 
+-static u64 eng_fnv1a(const void* data, u32 n, u64 hash)
++static inline u64 eng_fnv1a(const void* data, u32 n, u64 hash)
+ {
+     const u8* p = (const u8*)data;
+     for (u32 i = 0; i < n; i++) { hash ^= p[i]; hash *= 1099511628211ull; }
 @@ -266,10 +502,17 @@ void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
      rs->cull_enable = rsx_dsp_reg(rsx, 0x183C) & 1;
      rs->cull_face   = rsx_dsp_reg(rsx, 0x1830);
@@ -14785,7 +14817,7 @@ index 9a76e67b..0bdf3729 100644
              mask |= 1u << u;
      }
      return mask;
-@@ -1011,12 +2111,24 @@ typedef struct {
+@@ -1011,17 +2111,29 @@ typedef struct {
      u64 structural;             /* rsx_fp_structural_hash; 0 = will not hash */
      int constants_ok;
      u32 tex_mask;               /* rsx_fp_texture_mask */
@@ -14810,6 +14842,12 @@ index 9a76e67b..0bdf3729 100644
  static eng_fp_memo s_fp_memo[ENG_PROG_MEMO];
  static u32 s_memo_clock;
  static u64 ds_memo_hit[2], ds_memo_miss[2];     /* drawstats: vp, fp */
+ 
+-static u64 eng_fnv1a(const void* data, u32 n, u64 hash);
++static inline u64 eng_fnv1a(const void* data, u32 n, u64 hash);
+ 
+ static u32 eng_memo_victim_vp(void)
+ {
 @@ -1037,11 +2149,24 @@ static const eng_vp_memo* eng_vp_current(void)
      const u32 start = rsx_dsp_vp_start(&g.rsx);
      if (start >= RSX_DSP_VP_INSTR) return NULL;
@@ -50489,7 +50527,7 @@ index 3addd485..e24ca04e 100644
          __attribute__((musttail)) return fn(ctx);
  #else
 diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
-index 89f3d8e3..2f1fd7de 100644
+index 89f3d8e3..6613a8eb 100644
 --- a/runtime/spu/spu_coherency.c
 +++ b/runtime/spu/spu_coherency.c
 @@ -11,9 +11,12 @@
@@ -50514,7 +50552,7 @@ index 89f3d8e3..2f1fd7de 100644
  typedef struct { _Alignas(128) atomic_int v; atomic_uint seq; char pad[120]; } ll_stripe;
  static ll_stripe g_ll[SPU_LL_STRIPES];
  static inline void ll_pause(void)
-@@ -82,14 +86,69 @@ static inline void ll_pause(void)
+@@ -82,14 +86,73 @@ static inline void ll_pause(void)
      __builtin_ia32_pause();
  #endif
  }
@@ -50527,7 +50565,11 @@ index 89f3d8e3..2f1fd7de 100644
 + * core changes; what any thread reads or writes does not.
 + * PS3_LL_STAT=1: every ~5 s, how many takes were contended, spins, yields. */
 +static int s_ll_knobs_done;
++#ifdef __ANDROID__
++static unsigned s_ll_spin = 256, s_ll_seq_spin = 0;
++#else
 +static unsigned s_ll_spin = 4096, s_ll_seq_spin = 0;
++#endif
 +static int s_ll_stat;
 +static _Atomic unsigned long s_ll_n_take, s_ll_n_cont, s_ll_n_spin, s_ll_n_yield,
 +                             s_ll_n_seqw, s_ll_n_seqspin, s_ll_n_seqyield;
@@ -50588,7 +50630,7 @@ index 89f3d8e3..2f1fd7de 100644
      }
      /* Seqlock writer: odd while held, and the increment ordered before any
       * write the holder makes (Boehm's seqlock pattern). */
-@@ -105,8 +164,23 @@ static void ll_drop(ll_stripe* s)
+@@ -105,8 +168,23 @@ static void ll_drop(ll_stripe* s)
  }
  static uint32_t ll_seq_begin(ll_stripe* s)
  {
@@ -50614,7 +50656,7 @@ index 89f3d8e3..2f1fd7de 100644
      return q;
  }
  static int ll_seq_valid(ll_stripe* s, uint32_t q)
-@@ -203,14 +277,16 @@ void spu_lockline_unlock(void) { spu_lockline_unlock_mask(~0ull); }
+@@ -203,14 +281,16 @@ void spu_lockline_unlock(void) { spu_lockline_unlock_mask(~0ull); }
  #define SPU_COH_LINES       (1u << (32 - SPU_COH_LINE_SHIFT))   /* 2^25 lines */
  #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
  
@@ -50633,7 +50675,7 @@ index 89f3d8e3..2f1fd7de 100644
  
  /* The SPU contexts that have reserved a line. Sized to match the MFC engine
   * registry in spu_channels.c, which is the ceiling on live SPU contexts. */
-@@ -312,6 +388,13 @@ static __declspec(thread) int t_ppu_slot = -1;
+@@ -312,6 +392,13 @@ static __declspec(thread) int t_ppu_slot = -1;
  #else
  static __thread int t_ppu_slot = -1;
  #endif
@@ -50647,7 +50689,7 @@ index 89f3d8e3..2f1fd7de 100644
  
  static void ppu_resv_clear(uint32_t line, int except)
  {
-@@ -325,22 +408,30 @@ static void ppu_resv_clear(uint32_t line, int except)
+@@ -325,22 +412,30 @@ static void ppu_resv_clear(uint32_t line, int except)
      }
  }
  
@@ -50690,7 +50732,7 @@ index 89f3d8e3..2f1fd7de 100644
          if (t_ppu_slot < 0) {
              static int warned;
              if (!warned++) fprintf(stderr, "[spu-coh] more than %d PPU threads hold reservations\n",
-@@ -448,6 +539,7 @@ void spu_coh_unregister(spu_context* ctx)
+@@ -448,6 +543,7 @@ void spu_coh_unregister(spu_context* ctx)
          if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_RELAXED) == ctx)
              __atomic_store_n(&s_coh_ctxs[i], NULL, __ATOMIC_RELEASE);
      spu_lockline_unlock();
@@ -50698,7 +50740,7 @@ index 89f3d8e3..2f1fd7de 100644
  }
  
  /* Drop every registered context that lies in [lo, hi) -- a host thread's
-@@ -463,13 +555,14 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
+@@ -463,13 +559,14 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
          uintptr_t c = (uintptr_t)__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_RELAXED);
          if (c >= lo && c < hi) {
              static int _n = 0;
@@ -50714,7 +50756,7 @@ index 89f3d8e3..2f1fd7de 100644
  }
  
  int spu_coh_is_reserved(uint32_t addr)
-@@ -504,10 +597,119 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
+@@ -504,10 +601,119 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
      }
  }
  
@@ -50834,7 +50876,7 @@ index 89f3d8e3..2f1fd7de 100644
      ppu_resv_clear(ea & ~127u, -1);
      notify_spus(ea & ~127u);
  }
-@@ -515,6 +717,7 @@ void spu_coh_notify_write(uint32_t ea)
+@@ -515,6 +721,7 @@ void spu_coh_notify_write(uint32_t ea)
  /* A store by the current PPU thread: its own reservation survives it. */
  void spu_coh_notify_write_from_ppu(uint32_t ea)
  {
@@ -50842,7 +50884,7 @@ index 89f3d8e3..2f1fd7de 100644
      ppu_resv_clear(ea & ~127u, t_ppu_slot);
      notify_spus(ea & ~127u);
  }
-@@ -544,6 +747,239 @@ static void notify_spus(uint32_t line)
+@@ -544,6 +751,239 @@ static void notify_spus(uint32_t line)
      }
  }
  
