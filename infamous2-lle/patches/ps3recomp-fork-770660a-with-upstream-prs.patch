@@ -7344,7 +7344,7 @@ index 00000000..f8ee047f
 +    puts("PS3_GAMEDATA_ROOT moves the save root and the listing follows it");
 +}
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 73b7e71e..5b004ec1 100644
+index 73b7e71e..103e9c88 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -9,13 +9,18 @@
@@ -7768,15 +7768,37 @@ index 73b7e71e..5b004ec1 100644
  }
  
  /* Deliver pending handlers on the calling host thread. Serialize the entire
-@@ -685,6 +993,7 @@ void cellGcm_request_tick(void)
+@@ -685,12 +993,27 @@ void cellGcm_request_tick(void)
   * pending notifications untouched when another pump is active. */
  void ppu_gcm_pump(void)
  {
 +    gcm_db_guest_check();
++    /* Every HLE call and lv2 syscall of every guest thread comes through here,
++     * and almost always nothing is pending. Look before taking: the pump lock
++     * and the two exchanges are three atomic read-modify-writes on lines all
++     * the guest threads share (~0.5% of the main PPU thread on the tablet).
++     * A tick marked after this look is delivered at the next call, as one
++     * marked just after the exchanges always was. GCM_PUMP_DBG counts every
++     * call, so it keeps the old path. */
++    static int d = -1;
++    if (d < 0) d = getenv("GCM_PUMP_DBG") ? 1 : 0;
++#ifdef _WIN32
++    if (!d && !s_gcm_pending && !s_user_pending) return;
++#else
++    if (!d && !atomic_load_explicit(&s_gcm_pending, memory_order_relaxed)
++           && !atomic_load_explicit(&s_user_pending, memory_order_relaxed)) return;
++#endif
      if (!GCM_PUMP_TRY_ENTER()) return;
      long p = (long)GCM_PENDING_TAKE();
      u64 user = GCM_USER_PENDING_TAKE();
-@@ -701,7 +1010,17 @@ void ppu_gcm_pump(void)
+     /* GCM_PUMP_DBG=1: how often each guest handler is actually delivered. */
+-    { static int d = -1; static unsigned nv, nf, calls;
+-      if (d < 0) d = getenv("GCM_PUMP_DBG") ? 1 : 0;
++    { static unsigned nv, nf, calls;
+       if (d) { calls++; if (p & 1) nv++; if (p & 2) nf++;
+                if ((calls % 20000) == 0)
+                    fprintf(stderr, "[gcm-pump] calls=%u vblank=%u flip=%u vcount=%u%c",
+@@ -701,7 +1024,17 @@ void ppu_gcm_pump(void)
                             0, 0, 0, 0, 0, 0, 0);
      }
      if (p & 2) {
@@ -7795,7 +7817,7 @@ index 73b7e71e..5b004ec1 100644
          if (s_flip_handler_opd && g_ps3_guest_caller) {
              ydkj_restore_handler_opd(s_flip_handler_opd, s_flip_handler_code);
              g_ps3_guest_caller(s_flip_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
-@@ -713,11 +1032,14 @@ void ppu_gcm_pump(void)
+@@ -713,11 +1046,14 @@ void ppu_gcm_pump(void)
              g_ps3_guest_caller(s_user_handler_opd, (uint64_t)cmd, 0, 0, 0, 0, 0, 0, 0);
      }
      GCM_PUMP_LEAVE();
@@ -7811,7 +7833,7 @@ index 73b7e71e..5b004ec1 100644
  /* Only deliver a flip completion when a flip is actually outstanding.
   *
   * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
-@@ -732,8 +1054,11 @@ void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
+@@ -732,8 +1068,11 @@ void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
   * the callback IS the flip interrupt -- no flip, no callback. */
  void cellGcmTickFlip(void)
  {
@@ -7825,7 +7847,7 @@ index 73b7e71e..5b004ec1 100644
  }
  
  /* Drain the game's GCM FIFO into the RSX backend. Called from the present thread
-@@ -773,15 +1098,282 @@ unsigned long long ps3_ms_now(void)
+@@ -773,15 +1112,282 @@ unsigned long long ps3_ms_now(void)
  #ifdef _WIN32
      return (unsigned long long)GetTickCount64();
  #else
@@ -8109,7 +8131,7 @@ index 73b7e71e..5b004ec1 100644
  /* How close `current` must get to `end` before the runtime will recycle a ring
   * on the title's behalf. One gcmReserve is 8 bytes; a page of slack keeps a
   * title that is merely near the end from being touched. */
-@@ -857,6 +1449,37 @@ static u32 nv309e_swz(u32 x, u32 y, u32 l2w, u32 l2h)
+@@ -857,6 +1463,37 @@ static u32 nv309e_swz(u32 x, u32 y, u32 l2w, u32 l2h)
      return off;
  }
  
@@ -8147,7 +8169,7 @@ index 73b7e71e..5b004ec1 100644
  static void nv3089_blit(void)
  {
      u32 out_w = s_nv3089.out_sz & 0xFFFF, out_h = s_nv3089.out_sz >> 16;
-@@ -864,6 +1487,15 @@ static void nv3089_blit(void)
+@@ -864,6 +1501,15 @@ static void nv3089_blit(void)
      u32 in_pitch = s_nv3089.in_fmt & 0xFFFF;
      u32 dst_pitch = s_gcm2d.pitch >> 16;
      if (!out_w || !out_h || !in_pitch || !dst_pitch) return;
@@ -8163,7 +8185,7 @@ index 73b7e71e..5b004ec1 100644
      /* NV3089_GATE=<file>: log every blit's geometry while <file> exists, so a
       * capture covers the scene of interest instead of the first N since boot. */
      { static const char* gate = (const char*)-1; static unsigned poll; static int open_gate;
-@@ -938,10 +1570,10 @@ static void nv3089_blit(void)
+@@ -938,10 +1584,10 @@ static void nv3089_blit(void)
            const u8* sbase = vm_base + src2;
            u8* dbase = vm_base + dst2;
            for (u32 y = 0; y < out_h; y++) {
@@ -8176,7 +8198,7 @@ index 73b7e71e..5b004ec1 100644
                    memcpy(dbase + (u64)nv309e_swz(x, y, l2w, l2h) * 4,
                           srow + (u32)(su >> 20) * 4, 4);
                }
-@@ -975,7 +1607,7 @@ static void nv3089_blit(void)
+@@ -975,7 +1621,7 @@ static void nv3089_blit(void)
                   cellGcmResolveLocated(_dl, s_gcm2d.dst_offset), dst_pitch, _dl?"LOCAL":"MAIN",
                   out_x, out_y, 10); }
          static int _w = 0;
@@ -8185,7 +8207,7 @@ index 73b7e71e..5b004ec1 100644
          return;
      }
      int src_local = (s_nv3089.src_dma != 0xFEED0001u);
-@@ -1000,15 +1632,43 @@ static void nv3089_blit(void)
+@@ -1000,15 +1646,43 @@ static void nv3089_blit(void)
      u32 dbpp = (s_gcm2d.color_fmt == 4u /* R5G6B5 */) ? 2u
               : (s_gcm2d.color_fmt == 1u /* Y8 */)     ? 1u : 4u;
      u32 bpp = (sbpp == dbpp) ? sbpp : 4u;
@@ -8231,7 +8253,7 @@ index 73b7e71e..5b004ec1 100644
              u32 sx = (u32)(su >> 20);
              u32 s = src + sy * in_pitch + sx * bpp;
              u32 d = dst + dy * dst_pitch + dx * bpp;
-@@ -1017,6 +1677,7 @@ static void nv3089_blit(void)
+@@ -1017,6 +1691,7 @@ static void nv3089_blit(void)
              else               vm_write8(d, vm_read8(s));
          }
      }
@@ -8239,7 +8261,7 @@ index 73b7e71e..5b004ec1 100644
      { static int _n = 0; static int cap = -1;
        if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
        if (cap && _n < cap) { _n++;
-@@ -1068,7 +1729,7 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+@@ -1068,7 +1743,7 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
           * NV308A, so seeing it identifies the object bound here. */
          if (method == 0x0300) { s_nv309e.fmt = data; s_nv309e.active = 1;
                                  s_nv309e.subch = (int)subch;
@@ -8248,7 +8270,7 @@ index 73b7e71e..5b004ec1 100644
                  printf("[NV309E] format=0x%08X (log2 %ux%u fmt=0x%X)%c", data,
                         1u << ((data >> 16) & 0xFF), 1u << ((data >> 24) & 0xFF),
                         data & 0xFFFF, 10); }
-@@ -1091,7 +1752,7 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+@@ -1091,7 +1766,7 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
              int local = (s_gcm2d.dst_dma != 0xFEED0001u);
              u32 base = cellGcmResolveLocated(local, s_gcm2d.dst_offset);
              { static int _it = 0;
@@ -8257,7 +8279,7 @@ index 73b7e71e..5b004ec1 100644
                    printf("[GCM2D] inline write dst=0x%08X (off=0x%X dma=0x%X pt=%u,%u pitch=%u) = 0x%08X\n",
                           base + py * dst_pitch + px * 4, s_gcm2d.dst_offset,
                           s_gcm2d.dst_dma, px, py, dst_pitch, data); }
-@@ -1153,6 +1814,7 @@ int cellGcm_take_flip_pending_synced(void)
+@@ -1153,6 +1828,7 @@ int cellGcm_take_flip_pending_synced(void)
      u32 get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
      if (get != put) return 0;   /* frame not fully drained yet */
      s_flip_pending = 0;
@@ -8265,7 +8287,7 @@ index 73b7e71e..5b004ec1 100644
      return 1;
  }
  
-@@ -1168,9 +1830,18 @@ int cellGcm_take_flip_pending_synced(void)
+@@ -1168,9 +1844,18 @@ int cellGcm_take_flip_pending_synced(void)
   * register advances at most one fence per tick, so every value is observable
   * for >= 16 ms, like hardware. (Throttling the DRAIN at fence boundaries
   * instead starved wrap recycles and wedged the backend -- don't.) */
@@ -8287,7 +8309,7 @@ index 73b7e71e..5b004ec1 100644
  
  /* A JUMP/CALL whose target has no IO mapping must not be taken. Taking one
   * teleports the walker into unmapped space, where it can never reach `put`
-@@ -1181,7 +1852,7 @@ static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer+consu
+@@ -1181,7 +1866,7 @@ static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer+consu
  static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
  {
      static int n = 0;
@@ -8296,7 +8318,7 @@ index 73b7e71e..5b004ec1 100644
          fprintf(stderr, "[cellGcmSys] FIFO %s to unmapped IO 0x%08X (word 0x%08X) "
                  "-- not taken, drain stops here\n", kind, target, word);
  }
-@@ -1244,8 +1915,39 @@ void gcm_forget_spu_blocks(void)
+@@ -1244,8 +1929,39 @@ void gcm_forget_spu_blocks(void)
      s_spu_blk_w = 0;
  }
  
@@ -8336,7 +8358,7 @@ index 73b7e71e..5b004ec1 100644
      if (!size || size > 0x40000u) return;
      u32 room = 0;
      u32 io = gcm_ea2io_range(ea, &room);
-@@ -1262,6 +1964,118 @@ void gcm_note_spu_put(u32 ea, u32 size)
+@@ -1262,6 +1978,118 @@ void gcm_note_spu_put(u32 ea, u32 size)
      s_spu_blk_w = (s_spu_blk_w + 1) % GCM_SPU_BLK_N;
  }
  
@@ -8455,7 +8477,7 @@ index 73b7e71e..5b004ec1 100644
  /* The recorded block the RSX is being pointed at, or 0xFFFFFFFF.
   *
   * `put` sits at or just past the end of the block the title wants executed --
-@@ -1294,7 +2108,7 @@ static u32 gcm_spu_block_for_put(u32 put)
+@@ -1294,7 +2122,7 @@ static u32 gcm_spu_block_for_put(u32 put)
  static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
  {
      static int n = 0;
@@ -8464,7 +8486,7 @@ index 73b7e71e..5b004ec1 100644
          fprintf(stderr, "[cellGcmSys] FIFO resync (%s) 0x%08X -> put 0x%08X\n",
                  why, *getoff, put);
      /* If an SPU DMA'd a pushbuffer that ends just short of `put`, that is the
-@@ -1305,7 +2119,7 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+@@ -1305,7 +2133,7 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
       * by the backend as prim=0. */
      u32 land = gcm_spu_block_for_put(put);
      if (land == 0xFFFFFFFFu) land = put;
@@ -8473,7 +8495,7 @@ index 73b7e71e..5b004ec1 100644
          fprintf(stderr, "[cellGcmSys] resync landing on SPU pushbuffer "
                  "0x%08X (put 0x%08X) instead of skipping to put\n", land, put); }
  
-@@ -1323,7 +2137,7 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+@@ -1323,7 +2151,7 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
              gcm_ref_push_at(vm_read32(dea), io);
              rescued++;
          }
@@ -8482,7 +8504,7 @@ index 73b7e71e..5b004ec1 100644
              fprintf(stderr, "[cellGcmSys] resync rescued %u fence(s) from"
                      " 0x%08X..0x%08X\n", rescued, from, land); }
      }
-@@ -1332,8 +2146,12 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+@@ -1332,8 +2160,12 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
  
  static void gcm_fifo_dump_around(u32 getoff)
  {
@@ -8496,7 +8518,7 @@ index 73b7e71e..5b004ec1 100644
      for (u32 t = 0; t < GCM_TRACE_N; t++) {
          u32 k = (s_tr_i + t) % GCM_TRACE_N;
          if (!s_tr_w[k]) continue;
-@@ -1350,19 +2168,194 @@ static void gcm_fifo_dump_around(u32 getoff)
+@@ -1350,19 +2182,194 @@ static void gcm_fifo_dump_around(u32 getoff)
      }
  }
  
@@ -8697,7 +8719,7 @@ index 73b7e71e..5b004ec1 100644
  }
  
  /* Global fence-publication counter: lets the lwmutex convoy trace correlate a
-@@ -1382,17 +2375,17 @@ unsigned long long ps3_qpc_us(void)
+@@ -1382,17 +2389,17 @@ unsigned long long ps3_qpc_us(void)
  
  static void gcm_ref_publish_one(void)
  {
@@ -8720,7 +8742,7 @@ index 73b7e71e..5b004ec1 100644
      g_gcm_ref_pub_count++;
  }
  
-@@ -1464,22 +2457,155 @@ void cellGcm_ref_on_poll(void)
+@@ -1464,22 +2471,155 @@ void cellGcm_ref_on_poll(void)
      if (now.QuadPart - s_last_pub >= min_gap) {
          gcm_ref_publish_one();
          s_last_pub = now.QuadPart;
@@ -8877,7 +8899,7 @@ index 73b7e71e..5b004ec1 100644
      { static unsigned _n = 0; static unsigned long long _t0 = 0;
        extern unsigned long long ps3_ms_now(void);
        _n++;
-@@ -1594,6 +2720,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1594,6 +2734,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * short of `put` every tick is the signature of a FIFO that can never
       * catch up, and the reason is the whole diagnosis. */
      const char* why = "caught-up";
@@ -8885,7 +8907,7 @@ index 73b7e71e..5b004ec1 100644
      while (s_fifo_getoff != put && budget-- > 0) {
          u32 ea = gcm_io2ea(s_fifo_getoff);
          if (!ea) {
-@@ -1608,7 +2735,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1608,7 +2749,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
              static u32 last_bad; static int n;
              if (s_fifo_getoff != last_bad || n < 4) {
                  last_bad = s_fifo_getoff;
@@ -8894,7 +8916,7 @@ index 73b7e71e..5b004ec1 100644
                      fprintf(stderr, "[cellGcmSys] FIFO get=0x%08X has no IO "
                              "mapping -- resyncing to put=0x%08X\n",
                              s_fifo_getoff, put);
-@@ -1617,7 +2744,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1617,7 +2758,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
              why = "no-io-mapping";
              break;
          }
@@ -8909,7 +8931,7 @@ index 73b7e71e..5b004ec1 100644
          /* Only remember offsets BELOW put -- those are positions in the
           * ring the title is writing. A park in another region is where the
           * walker gave up, not how far it got through the ring. */
-@@ -1626,6 +2759,29 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1626,6 +2773,29 @@ static void gcm_rsx_process_fifo_unlocked(void)
          s_tr_w[s_tr_i % GCM_TRACE_N] = w;
          s_tr_i++;
          u32 type = w >> 29;
@@ -8939,7 +8961,7 @@ index 73b7e71e..5b004ec1 100644
  
          if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
              /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
-@@ -1647,6 +2803,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1647,6 +2817,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
                if (dbg && (flips <= 8ull || (flips % 200ull) == 0))
                    fprintf(stderr, "[flipword] %llu FIFO flip words decoded%c",
                            flips, 10); }
@@ -8949,7 +8971,7 @@ index 73b7e71e..5b004ec1 100644
              if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
                  /* Queued by _cellGcmSetFlipCommand, which already did the
                   * guest-visible half of the request. */
-@@ -1665,18 +2824,23 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1665,18 +2838,23 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * "Command Buffer Overflow" forever. Past the threshold keep
               * draining -- the intermediate presents are frames we are too far
               * behind to show anyway. No-op for a title that is keeping up. */
@@ -8980,7 +9002,7 @@ index 73b7e71e..5b004ec1 100644
                /* A JUMP to its own address is the "park the RSX here" idiom:
                 * the title leaves it at the write head so the GPU stops if it
                 * catches up, and overwrites it when the next segment is
-@@ -1690,8 +2854,35 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1690,8 +2868,35 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     * park standing -- it only patches a park when it reuses that
                     * block. Waiting for a patch that will not come freezes the
                     * FIFO for the rest of the run, so follow the write head. */
@@ -9018,7 +9040,7 @@ index 73b7e71e..5b004ec1 100644
                    break;
                }
                s_fifo_getoff = tgt; }
-@@ -1699,7 +2890,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1699,7 +2904,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
          }
          if ((w & 3) == 2) {                    /* CALL: offset | 2 */
              { u32 tgt = w & 0x1FFFFFFCu;
@@ -9029,7 +9051,7 @@ index 73b7e71e..5b004ec1 100644
                s_fifo_calloff = s_fifo_getoff + 4;
                s_fifo_getoff  = tgt; }
              continue;
-@@ -1709,6 +2902,17 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1709,6 +2916,17 @@ static void gcm_rsx_process_fifo_unlocked(void)
              s_fifo_calloff = 0;
              continue;
          }
@@ -9047,7 +9069,7 @@ index 73b7e71e..5b004ec1 100644
          if (type == 0 || type == 2) {          /* method (incrementing / NI) */
              u32 count  = (w >> 18) & 0x7FF;
              u32 method = w & 0x1FFCu;
-@@ -1754,25 +2958,108 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1754,25 +2972,108 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      u32 m = (type == 0) ? method + i * 4 : method;
                      u32 v = vm_read32(dea);
                      u32 la = GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu);
@@ -9163,7 +9185,7 @@ index 73b7e71e..5b004ec1 100644
              for (u32 i = 0; i < count; i++) {
                  u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                  if (!dea) break;
-@@ -1840,7 +3127,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1840,7 +3141,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                    { static u32 vw = 1;
                      if (vw == 1) { const char* e = getenv("GCM_VAL_WATCH"); vw = e ? (u32)strtoul(e, 0, 16) : 0; }
                      if (vw && dw == vw) {
@@ -9172,7 +9194,7 @@ index 73b7e71e..5b004ec1 100644
                              printf("[valwatch] subch=%u method=0x%04X = 0x%08X get=0x%X%c", subch, m, vw, s_fifo_getoff, 10);
                      } }
                    /* ...and surface offsets (colour 0x210/0x218/0x288/0x28C, zeta 0x214) and texture 1 offset */
-@@ -1895,7 +3182,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1895,7 +3196,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  } else if (mfull == 0xE920u || mfull == 0xE924u) {
                      cellGcmSetFlipCommand(dw & 7u);
                  } else if (subch == 0 || (subch == 1 && !s1_2d)) {
@@ -9189,7 +9211,7 @@ index 73b7e71e..5b004ec1 100644
                      /* NV406E_SET_REFERENCE: queue the fence value for PACED
                       * publication (gcm_ref_publish below) instead of letting a
                       * later fence in the same batch overwrite it. */
-@@ -1906,7 +3201,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1906,7 +3215,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                       * tells the title every queried object is occluded. */
                      if (m == 0x1800) {
                          const u32 v = dw, idx = (v & 0xFFFFFFu) / 16u;
@@ -9198,7 +9220,7 @@ index 73b7e71e..5b004ec1 100644
                          if (idx < CELL_GCM_MAX_REPORT_COUNT) {
                              s_report_data[idx].timestamp = get_timestamp_ns();
                              s_report_data[idx].value = (v >> 24) == 1u ? 0xFFFFu : 0u;
-@@ -1916,11 +3211,22 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1916,11 +3225,22 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      gcm_2d_method(subch, m, dw);
                  }
              }
@@ -9222,7 +9244,7 @@ index 73b7e71e..5b004ec1 100644
          s_fifo_getoff += 4;                    /* unknown word: skip */
      }
  
-@@ -1955,7 +3261,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1955,7 +3275,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
        if (passes && budget <= 0 && s_fifo_getoff != put) {
            if (++burned >= passes) {
                static int n = 0;
@@ -9231,7 +9253,7 @@ index 73b7e71e..5b004ec1 100644
                    fprintf(stderr, "[cellGcmSys] FIFO walker circling (get=0x%08X, "
                            "put=0x%08X, full budget burned x%d) -- following the "
                            "write head\n", s_fifo_getoff, put, burned);
-@@ -1964,8 +3270,22 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1964,8 +3284,22 @@ static void gcm_rsx_process_fifo_unlocked(void)
            }
        } else burned = 0; }
  
@@ -9255,7 +9277,7 @@ index 73b7e71e..5b004ec1 100644
            if (++stuck >= 8) { gcm_fifo_dump_around(s_fifo_getoff);
                               gcm_fifo_resync_why("stuck-get", &s_fifo_getoff, put); stuck = 0; }
        } else { stuck = 0; last = s_fifo_getoff; } }
-@@ -1974,6 +3294,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1974,6 +3308,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * per tick (gcm_ref_push/gcm_ref_publish_one above) so every SET_REFERENCE
       * value stays observable to equality-waiters. The wrap recycle path polls
       * the drained EA. */
@@ -9264,7 +9286,7 @@ index 73b7e71e..5b004ec1 100644
      if (getenv("GCM_DRAINDBG")) {
          static int n2 = 0;
          if (n2++ % 60 == 0)
-@@ -2057,7 +3379,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2057,7 +3393,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  s_fifo_getoff = io_begin;                          /* get */
                  put = io_begin;
                  static int n = 0;
@@ -9273,7 +9295,7 @@ index 73b7e71e..5b004ec1 100644
                      fprintf(stderr, "[cellGcmSys] recycled the title's own ring "
                              "(ctx=0x%08X begin=0x%08X end=0x%08X) -- its callback "
                              "does not%c", ctx, begin, end, 10);
-@@ -2139,7 +3461,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
+@@ -2139,7 +3475,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
      while (g_gcm_fifo_drained_ea != begin && spins < 2000) { Sleep(1); spins++; }
      if (spins >= 2000) {
          static int warned = 0;
@@ -9282,7 +9304,7 @@ index 73b7e71e..5b004ec1 100644
              printf("[cellGcmSys] fifo recycle: drain stalled (drained=0x%08X begin=0x%08X)\n",
                     g_gcm_fifo_drained_ea, begin);
      }
-@@ -2247,7 +3569,7 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+@@ -2247,7 +3583,7 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
            }
        } }
  
@@ -9291,7 +9313,7 @@ index 73b7e71e..5b004ec1 100644
          fprintf(stderr, "[FLIP] SetFlipCommand(buf=%u) set=%d\n",
                  bufferId, bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM ? s_display_buffer_set[bufferId] : -1); }
      if (bufferId >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM)
-@@ -2260,14 +3582,28 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+@@ -2260,14 +3596,28 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
      /* in_fifo: the flip sits in the command stream as a GCM_FLIP_MARKER, and
       * the drain does this half when it reaches it (see the 0xFEAD case). */
      if (!in_fifo) {
@@ -9320,7 +9342,7 @@ index 73b7e71e..5b004ec1 100644
  
      /* Invoke via OPD resolution, not a raw call into guest code.
       *
-@@ -2310,9 +3646,19 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+@@ -2310,9 +3660,19 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
       * while the guest may be between advancing current and flushing: put
       * then lands on begin, the guest's closing fence is never executed, and
       * it spins on `ref` for good. Safe when the walker has left the head of
@@ -9342,7 +9364,7 @@ index 73b7e71e..5b004ec1 100644
          s_fifo_getoff >= io_begin + GCM_RECYCLE_MARGIN) {
          vm_write32(cur + 4, 0x20000000u | io_begin);   /* JUMP -> begin */
          vm_write32(ctx + 8, begin);
-@@ -2571,7 +3917,7 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
+@@ -2571,7 +3931,7 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
      printf("[cellGcmSys] WARNING: AddressToOffset failed for 0x%08X\n", address);
      vm_write32(off_ea, 0);
      { static int _d = -1; if (_d < 0) _d = getenv("A2O_FAILDBG") ? 1 : 0;
@@ -9351,7 +9373,7 @@ index 73b7e71e..5b004ec1 100644
            fprintf(stderr, "[A2O] FAILED ea=0x%08X (not in local or IO space)%c",
                    address, 10); } }
      return CELL_GCM_ERROR_FAILURE;
-@@ -2818,7 +4164,7 @@ CellGcmReportData* cellGcmGetReportDataAddress(u32 index)
+@@ -2818,7 +4178,7 @@ CellGcmReportData* cellGcmGetReportDataAddress(u32 index)
   * walker fills it). Unregistered, every call returned a faked 0. */
  u32 cellGcmGetReport(u32 type, u32 index)
  {
@@ -9360,7 +9382,7 @@ index 73b7e71e..5b004ec1 100644
        if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 8 || (n % 2000) == 0) printf("[cellGcmSys] GetReport(type=%u, index=%u) -> %u%c", type, index,
                            index < CELL_GCM_MAX_REPORT_COUNT ? s_report_data[index].value : 0u, 10); }
      if (index >= CELL_GCM_MAX_REPORT_COUNT) return 0;
-@@ -2960,7 +4306,7 @@ u32 cellGcmGetTiledPitchSize(u32 size)
+@@ -2960,7 +4320,7 @@ u32 cellGcmGetTiledPitchSize(u32 size)
              if (s_valid_pitches[i] >= size) { r = s_valid_pitches[i]; break; }
          }
      }
@@ -9369,7 +9391,7 @@ index 73b7e71e..5b004ec1 100644
      return r;
  }
  
-@@ -3318,6 +4664,7 @@ void cellGcmQueueUserCommand(u32 cmd)
+@@ -3318,6 +4678,7 @@ void cellGcmQueueUserCommand(u32 cmd)
  {
      GCM_USER_STORE(cmd);
      GCM_USER_PENDING_STORE((1ULL << 32) | cmd);
@@ -46428,7 +46450,7 @@ index 00000000..c110aca8
 +
 +#endif /* PPU_FS_LANG_H */
 diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
-index b0a2608c..d66ac40b 100644
+index b0a2608c..526c798c 100644
 --- a/runtime/ppu/ppu_hle.cpp
 +++ b/runtime/ppu/ppu_hle.cpp
 @@ -17,6 +17,7 @@
@@ -46439,7 +46461,17 @@ index b0a2608c..d66ac40b 100644
  #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
  #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
  #include <stdlib.h>       /* getenv */
-@@ -269,7 +270,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+@@ -211,8 +212,7 @@ static void ps3_hle_unresolved(uint32_t nid, ppu_context* ctx)
+     ctx->gpr[3] = s_fake ? 0u : (uint64_t)(uint32_t)CELL_ERROR_ERROR;
+ }
+ 
+-extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
+-extern "C" uint32_t ppu_prof_resolve_host(void* ra);
++extern "C" void ppu_prof_stamp_ra(void* ctx, void* ra);
+ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+ {
+     /* HLE_BT_EVERY=<n>: dump the calling thread's guest stack every nth HLE
+@@ -269,12 +269,12 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
       * with CELL_SPURS_CORE_ERROR_STAT -> the SPURS task workload never attaches. */
      if (nid == 0xE0998DBFu && getenv("YDKJ_TUNERFIX")) {
          ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001112E;
@@ -46448,7 +46480,13 @@ index b0a2608c..d66ac40b 100644
              fprintf(stderr, "[TUNERFIX] sysPrxForUser 0xE0998DBF -> 0x8001112E (profiler not loaded)\n");
          return;
      }
-@@ -310,7 +311,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+     /* Guest-PC breadcrumb for the sampling profiler (see lv2_syscall). */
+-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
++    ppu_prof_stamp_ra(ctx, __builtin_return_address(0));   /* resolved when read */
+     g_last_hle_nid = nid;
+     /* Stamp the NAME here too, not only where a handler is found below.
+      *
+@@ -310,7 +310,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
                        s_ha = e ? (long)strtoul(e, 0, 16) : 0; }
        if (s_ha && nid == (uint32_t)s_ha) {
          static int _n = 0;
@@ -46457,7 +46495,7 @@ index b0a2608c..d66ac40b 100644
            fprintf(stderr, "[hle-args] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X "
                            "r7=0x%08X r8=0x%08X r9=0x%08X r10=0x%08X lr=0x%08X\n",
                    nid, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5],
-@@ -405,7 +406,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+@@ -405,7 +405,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
           * -> the SPURS task workload never attaches -> no movie decode. Return not-loaded. */
          if (nid == 0xE0998DBFu && getenv("YDKJ_TUNERFIX")) {
              ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001112E;
@@ -46466,7 +46504,7 @@ index b0a2608c..d66ac40b 100644
                  fprintf(stderr, "[TUNERFIX] sysPrxForUser 0xE0998DBF -> 0x8001112E (profiler not loaded)\n");
              return;
          }
-@@ -420,7 +421,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+@@ -420,7 +420,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
           * game's statCallback (r8 OPD) with a CellSaveDataStatGet{isNewData=1}, honor
           * its result, return CELL_SAVEDATA_RET_OK(0). Legit HLE (real first-run behavior). */
          if (nid==0xCDC6AEFDu) { static std::atomic<int> _sdi=-1; if(_sdi<0)_sdi=getenv("YDKJ_SAVEDATA")?1:0;
@@ -46475,7 +46513,7 @@ index b0a2608c..d66ac40b 100644
              uint32_t statCb=(uint32_t)ctx->gpr[8];               /* statCallback OPD */
              uint32_t SC=0x02000000u, SG=0x02000100u, SS=0x02000900u; /* scratch structs */
              for(uint32_t a=0x02000000u;a<0x02001000u;a+=4) vm_write32(a,0);
-@@ -436,7 +437,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+@@ -436,7 +436,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
              ctx->gpr[3]=0; /* CELL_SAVEDATA_RET_OK */
              return;
            } } }
@@ -46484,7 +46522,7 @@ index b0a2608c..d66ac40b 100644
              extern uint32_t vm_read32(uint64_t);
              uint32_t r7=(uint32_t)ctx->gpr[7], r8=(uint32_t)ctx->gpr[8];
              uint32_t r7c=r7?vm_read32(r7):0, r8c=r8?vm_read32(r8):0;
-@@ -465,7 +466,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+@@ -465,7 +465,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
      { unsigned t = (unsigned)ctx->thread_id;
        if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = e->name; }
      if (nid == 0xD0B1D189u /*cellGcmSetTile*/ || nid == 0xDC09357Eu /*SetDisplayBuffer*/) {
@@ -46493,7 +46531,7 @@ index b0a2608c..d66ac40b 100644
              fprintf(stderr, "[hle-trace] %s lr=0x%08X cia=0x%08X r3..r8=%08X %08X %08X %08X %08X %08X\n",
                      e->name, (uint32_t)ctx->lr, (uint32_t)ctx->cia,
                      (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],
-@@ -483,7 +484,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+@@ -483,7 +483,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
      { static std::atomic<int> _pl=-1; if(_pl<0)_pl=getenv("PS3_HLE_PTRCHECK")?1:0;
        if(_pl){ uint32_t rv=(uint32_t)r;
          if(rv>=0x10000000u && (rv & 0xFFFF0000u)!=0x80010000u && (rv & 0xFFFF0000u)!=0x80020000u){
@@ -46503,7 +46541,7 @@ index b0a2608c..d66ac40b 100644
  }
  
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index 11c34709..5f3f9fcb 100644
+index 11c34709..e81feb8b 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
 @@ -20,13 +20,15 @@
@@ -46730,7 +46768,42 @@ index 11c34709..5f3f9fcb 100644
  
  /* Per-thread active guest context, for the crash handler to report the guest PC
   * (ctx->pc, updated by lifted code at block boundaries) of a host AV. */
-@@ -2163,7 +2197,7 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
+@@ -2151,6 +2185,29 @@ static uint32_t g_addr[PPU_HASH_SIZE];
+ static ppu_fn   g_fn[PPU_HASH_SIZE];
+ static uint32_t g_fn_count = 0;
+ 
++/* Front cache of the indirect-call fast path (PS3_ICALL_FAST, below). The
++ * registry above is a 3 MB hash whose probe is two dependent loads into two
++ * arrays at a random slot; a walking profile on the tablet had both loads
++ * missing the cache on most calls (the first was 40% of ps3_indirect_call's
++ * samples, the second 16%). This direct-mapped 32 KB table keeps the targets
++ * actually called, each in ONE 64-bit word, so a hit is a single load:
++ *   bits 63..34  guest address >> 2   (lifted entry points are 4-aligned)
++ *   bits 33..0   (host fn - &ppu_lookup) / 4 + 2^33   (signed offset)
++ * 0 is empty: no 4-aligned guest address but 0 has a zero key, and the fast
++ * path never asks for 0. Only registry hits are cached and a registration
++ * that REPLACES a mapping clears the table, so a hit returns what the
++ * registry would. */
++#define ICALL_FC_BITS 12
++#define ICALL_FC_SIZE (1u << ICALL_FC_BITS)
++static uint64_t g_icall_fc[ICALL_FC_SIZE];
++static uint32_t g_icall_fc_gen = 0;   /* bumped before every clear (see the insert) */
++static void icall_fc_clear(void)
++{
++    __atomic_fetch_add(&g_icall_fc_gen, 1, __ATOMIC_SEQ_CST);
++    for (uint32_t i = 0; i < ICALL_FC_SIZE; i++)
++        __atomic_store_n(&g_icall_fc[i], 0, __ATOMIC_RELAXED);
++}
++
+ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
+ {
+     uint32_t a = (uint32_t)addr;
+@@ -2159,11 +2216,11 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
+      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
+     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
+         if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return; }
+-        if (g_addr[i] == a) { g_fn[i] = fn; return; }   /* overwrite */
++        if (g_addr[i] == a) { g_fn[i] = fn; icall_fc_clear(); return; }   /* overwrite */
          i = (i + 1) & PPU_HASH_MASK;
      }
      static int warned = 0;
@@ -46739,7 +46812,7 @@ index 11c34709..5f3f9fcb 100644
          fprintf(stderr, "[ppu] function table full (%u/%u) -- raise PPU_HASH_BITS; "
                  "0x%08X dropped\n", g_fn_count, (unsigned)PPU_HASH_SIZE, a);
  }
-@@ -2228,7 +2262,7 @@ extern "C" void ydkj_memmove_0036FA74(ppu_context* ctx)
+@@ -2228,7 +2285,7 @@ extern "C" void ydkj_memmove_0036FA74(ppu_context* ctx)
      if (vm_base && dst <= 0x400240A8u && 0x400240A8u < dst + n) {
          uint32_t soff = 0x400240A8u - dst + src;
          uint32_t sval = __builtin_bswap32(*(volatile uint32_t*)(vm_base + soff));
@@ -46748,7 +46821,7 @@ index 11c34709..5f3f9fcb 100644
              fprintf(stderr,"[memfix] copy dst=0x%08X src=0x%08X n=0x%X -> 0x400240A8 gets src[0x%08X]=0x%08X\n",
                      dst, src, n, soff, sval);
      }
-@@ -2559,15 +2593,84 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
+@@ -2559,15 +2616,111 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
   * the guest had it (b<cond>lrl branches through LR; CTR must not change). */
  static PPU_THREAD_LOCAL uint32_t g_icall_target;
  static PPU_THREAD_LOCAL int      g_icall_target_set;
@@ -46781,7 +46854,26 @@ index 11c34709..5f3f9fcb 100644
 +    for (const char* k : knobs) if (getenv(k)) return 1;
 +    return 0;
 +}
-+static inline ppu_fn icall_fast_fn(uint32_t addr)
++/* A front-cache miss: the registry, then the entry for next time. */
++static __attribute__((noinline)) ppu_fn icall_fc_miss(uint32_t addr, uint64_t* slot)
++{
++    const intptr_t base = (intptr_t)(void*)&ppu_lookup;
++    const uint32_t gen = __atomic_load_n(&g_icall_fc_gen, __ATOMIC_SEQ_CST);
++    ppu_fn fn = ppu_lookup(addr);
++    if (fn && !(addr & 3)) {
++        const intptr_t off = (intptr_t)(void*)fn - base;
++        if (!(off & 3) && off >= -((intptr_t)1 << 35) && off < ((intptr_t)1 << 35)) {
++            __atomic_store_n(slot, ((uint64_t)(addr >> 2) << 34) | (uint64_t)((off >> 2) + ((intptr_t)1 << 33)),
++                             __ATOMIC_SEQ_CST);
++            /* A mapping replaced while we looked it up: the clear may have run
++             * before our store, so take the entry out again. */
++            if (__atomic_load_n(&g_icall_fc_gen, __ATOMIC_SEQ_CST) != gen)
++                __atomic_store_n(slot, 0, __ATOMIC_SEQ_CST);
++        }
++    }
++    return fn;
++}
++static inline __attribute__((always_inline)) ppu_fn icall_fast_fn(uint32_t addr)
 +{
 +    int m = __atomic_load_n(&g_icall_mode, __ATOMIC_RELAXED);
 +    if (__builtin_expect(m < 0, 0)) {
@@ -46789,7 +46881,15 @@ index 11c34709..5f3f9fcb 100644
 +        __atomic_store_n(&g_icall_mode, m, __ATOMIC_RELAXED);
 +        if (m == 1) fprintf(stderr, "[ppu] indirect-call fast path off (diagnostic knob set)\n");
 +    }
-+    return (m == 0 && addr) ? ppu_lookup(addr) : nullptr;
++    if (m != 0 || !addr) return nullptr;
++    /* the front cache (see g_icall_fc) */
++    const uint32_t k = addr >> 2;
++    uint64_t* slot = &g_icall_fc[(k ^ (k >> ICALL_FC_BITS)) & (ICALL_FC_SIZE - 1)];
++    const uint64_t e = __atomic_load_n(slot, __ATOMIC_RELAXED);
++    if (__builtin_expect((uint32_t)(e >> 34) == k && !(addr & 3), 1))
++        return (ppu_fn)(void*)((intptr_t)(void*)&ppu_lookup
++                               + (((intptr_t)(e & ((1ull << 34) - 1)) - ((intptr_t)1 << 33)) << 2));
++    return icall_fc_miss(addr, slot);
 +}
 +#ifdef PPU_TRAMP
 +#  define ICALL_TRAMP(c) PPU_TRAMP(c)
@@ -46835,7 +46935,7 @@ index 11c34709..5f3f9fcb 100644
  {
      static std::atomic<int> on = -1;
      if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
-@@ -2614,7 +2717,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2614,7 +2767,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
        if(bc){ unsigned t=(unsigned)ctx->thread_id & 63; g_bc_last[t]=(uint32_t)ctx->ctr; g_bc_cnt[t]++; } }
  #ifdef _WIN32
      { static std::atomic<int64_t> tw=-2; if(tw==-2){const char*e=getenv("PPU_TOCWATCH"); tw=e?(int64_t)strtoul(e,0,16):-1;}
@@ -46844,7 +46944,7 @@ index 11c34709..5f3f9fcb 100644
          char* mb=(char*)GetModuleHandleA(0); void* bt[24]; unsigned short fr=RtlCaptureStackBackTrace(0,24,bt,0);
          char ln[800]; int p=snprintf(ln,sizeof ln,"[TOCWATCH] r2=0x%08X ctr=0x%08X bt:",(uint32_t)ctx->gpr[2],(uint32_t)ctx->ctr);
          for(int i=0;i<fr;i++) p+=snprintf(ln+p,sizeof(ln)-p," %llX",(unsigned long long)((char*)bt[i]-mb));
-@@ -2790,7 +2893,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2790,7 +2943,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                  uint32_t _c = __builtin_bswap32(*(volatile uint32_t*)(vm_base + _opd));
                  if (_c && (_c & 3) == 0) {
                      static int _n2 = 0;
@@ -46853,7 +46953,7 @@ index 11c34709..5f3f9fcb 100644
                          fprintf(stderr, "[ppu] OPD-RECOVER: ctr=0 -> dispatching opd[0]=0x%08X\n", _c);
                      addr = _c;
                  }
-@@ -2859,7 +2962,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2859,7 +3012,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          ppu_fn fn2 = ppu_lookup(toc_reg);
          if (fn2) {
              static int _n = 0;
@@ -46862,7 +46962,7 @@ index 11c34709..5f3f9fcb 100644
              ctx->gpr[2] = addr;        /* callee TOC = the (TOC) value from the code slot */
              addr = toc_reg; ctx->ctr = toc_reg;
              fn = fn2;
-@@ -2869,10 +2972,10 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2869,10 +3022,10 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          /* Recursion-depth guard: a malformed/cyclic jump table (or a tail-call
           * chain that never converges) can dispatch recursively without bound
           * and blow the host stack. Cap the depth, log once, then unwind. */
@@ -46875,7 +46975,7 @@ index 11c34709..5f3f9fcb 100644
                  fprintf(stderr, "[ppu] recursion cap @0x%08X depth=%d -- skipping\n", addr, s_depth);
              return;
          }
-@@ -2889,9 +2992,9 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2889,9 +3042,9 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
          g_vcall_sp++;
          fn(ctx);
@@ -46888,7 +46988,7 @@ index 11c34709..5f3f9fcb 100644
              if (_tf) ctx->gpr[2] = _toc0;
              tf(ctx);
          }
-@@ -2899,7 +3002,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2899,7 +3052,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          /* PPU_RETWATCH=<hex>: catch the first vcall(s) whose RETURN value (r3)
           * equals this, pinning the exact virtual method that produces the poison. */
          { static std::atomic<int64_t> rw=-2; if(rw==-2){const char*e=getenv("PPU_RETWATCH"); rw=e?(int64_t)strtoul(e,0,16):-1;}
@@ -46897,7 +46997,7 @@ index 11c34709..5f3f9fcb 100644
              fprintf(stderr,"[RETWATCH] vcall -> func_%08X returned r3=0x%08X\n", addr, (uint32_t)rw);
  #ifdef _WIN32
              void* bt[16]; unsigned short fr=RtlCaptureStackBackTrace(0,16,bt,0);
-@@ -2939,7 +3042,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2939,7 +3092,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
            if(_nv && ((tgt & 3u)!=0u || tgt < 0x10000u || tgt >= 0x40000000u)) _invalid = true; }
          if (_invalid) {
              static int _gn = 0;
@@ -46906,7 +47006,7 @@ index 11c34709..5f3f9fcb 100644
                uint32_t sp = (uint32_t)ctx->gpr[1];
                for (int d = 0; d < 12 && sp; d++) {
                    const uint32_t next = vm_read32(sp + 4);
-@@ -2953,13 +3056,13 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2953,13 +3106,13 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                    for (int i = 0; i < 24; i++) fprintf(stderr, " %08X", vm_read32(a0 + 4 * i));
                    fputc('\n', stderr); } }
  #ifdef _WIN32
@@ -46922,10 +47022,12 @@ index 11c34709..5f3f9fcb 100644
                  void* bt[24]; const int fr = backtrace(bt, 24);
                  backtrace_symbols_fd(bt, fr, 2); } }
  #endif
-@@ -3199,11 +3302,19 @@ extern "C" int lv2_try_syscall(ppu_context* ctx);
+@@ -3198,12 +3351,20 @@ extern "C" int lv2_try_syscall(ppu_context* ctx);
+  * A few syscalls the CRT needs at boot are handled inline (boot-tuned); the
   * rest are dispatched to the real lv2 table, and only genuinely-unregistered
   * numbers fall through to the return-CELL_OK stub. */
- extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
+-extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
++extern "C" void ppu_prof_stamp_ra(void* ctx, void* ra);
 +extern "C" __attribute__((weak)) void ppu_gcm_pump(void);   /* cellGcmSys.c */
  /* In-flight lv2 syscall per guest thread; 0 = not in a syscall. See the guard
   * in lv2_syscall() below. */
@@ -46942,7 +47044,7 @@ index 11c34709..5f3f9fcb 100644
  extern "C" void lv2_syscall(ppu_context* ctx)
  {
      /* One-shot: PPU_GUARD_EA=<hex> arms the page guard on that address without
-@@ -3215,6 +3326,15 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3215,6 +3376,15 @@ extern "C" void lv2_syscall(ppu_context* ctx)
            const char* e = getenv("PPU_GUARD_EA");
            if (e && *e) ppu_guard_page((uint32_t)strtoul(e, 0, 16)); } }
      uint64_t num = ctx->gpr[11];
@@ -46958,7 +47060,7 @@ index 11c34709..5f3f9fcb 100644
      /* Milestone: which lv2 calls this title makes, in first-occurrence order.
       * Formatting the key each time is noise next to the profiler stamp below,
       * which resolves a host return address to a guest function. */
-@@ -3224,11 +3344,19 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3224,28 +3394,36 @@ extern "C" void lv2_syscall(ppu_context* ctx)
       * A thread blocked in a syscall shows no in-flight HLE (syscalls do not go
       * through ps3_hle_call) and a stale CTR, so without this a wedged thread is
       * just "somewhere in ntdll". Cleared on every exit path by the guard. */
@@ -46981,7 +47083,11 @@ index 11c34709..5f3f9fcb 100644
      { unsigned t = (unsigned)ctx->thread_id;
        if (t < PS3_SC_INFLIGHT_MAX) g_sc_inflight[t] = (uint32_t)num; }
      /* Guest-PC breadcrumb for the sampling profiler: record the syscall
-@@ -3239,13 +3367,13 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+      * callsite (lr) in the runtime-side thread info. cia itself is the thread
+      * entry OPD (load-bearing for the entry trampoline) -- do not touch it. */
+-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
++    ppu_prof_stamp_ra(ctx, __builtin_return_address(0));   /* resolved when read */
+     /* PS3_SCTRACE_TID: trace every lv2 syscall made by the loader/worker thread
       * (tid=1) so we can see what it does AFTER receiving its q=1 event and why
       * it never registers handlers / loads assets. */
      { static std::atomic<int64_t> ws=-2; if(ws==-2){ws=getenv("PS3_SCTRACE_TID")?1:0;}
@@ -46997,7 +47103,7 @@ index 11c34709..5f3f9fcb 100644
          void* ra=__builtin_return_address(0); char* mb=(char*)GetModuleHandleA(0);
          uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
          for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
-@@ -3253,12 +3381,13 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3253,12 +3431,13 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                  bg,(unsigned long long)(tgt-bh),(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[7],(uint32_t)ctx->lr); } }
      /* Trace the port_send(port=1) sender (the cri kick): who sends it + the data
       * (data=0 seen -> is the decode-job payload null? a real uninit field?). */
@@ -47012,7 +47118,7 @@ index 11c34709..5f3f9fcb 100644
      switch (num) {
      case 352: {   /* sys_memory_get_user_memory_size(sys_memory_info_t* info)
                     * info = { u32 total_user_memory; u32 available_user_memory } */
-@@ -3387,7 +3516,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3387,7 +3566,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                  bt[bn] = 0;
                  if (strstr(bt, pat)) {
                      static int tn = 0;
@@ -47021,7 +47127,7 @@ index 11c34709..5f3f9fcb 100644
                          fprintf(stderr, "%c[TTY_BT] \"%.90s\"%c", 10, bt, 10);
                          ppu_log_host_chain("tty-bt");
                      }
-@@ -3406,7 +3535,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3406,7 +3585,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                  strstr(pt, "sentinel") || strstr(pt, "double-deallocate") ||
                  strstr(pt, "out of memory on request")) {
                  static int pc = 0;
@@ -47030,7 +47136,7 @@ index 11c34709..5f3f9fcb 100644
              }
          }
          /* DIAGNOSTIC (FLOW_PSSGTRACE=1): when the title's tty output carries a
-@@ -3474,7 +3603,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3474,7 +3653,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
              uint32_t _rv=(uint32_t)ctx->gpr[3];
              if (num < 1024) { s_acc[num]+=_dt; s_cnt[num]++; }
              if (_dt >= 150 || (num==130 && _dt >= 8)) {
@@ -47039,7 +47145,7 @@ index 11c34709..5f3f9fcb 100644
                  void* ra=__builtin_return_address(0);
                  uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
                  for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
-@@ -3701,7 +3830,7 @@ extern "C" uint32_t ppu_load_elf(const char* path)
+@@ -3701,7 +3880,7 @@ extern "C" uint32_t ppu_load_elf(const char* path)
                            if (memcmp(vm_base + keep_ea, keep, keep_len)) {
                                memcpy(vm_base + keep_ea, keep, keep_len);
                                static int n = 0;
@@ -47048,7 +47154,7 @@ index 11c34709..5f3f9fcb 100644
                            }
                            Sleep(2);
                        } } };
-@@ -3751,19 +3880,30 @@ extern "C" void (*g_ppu_thread_entry_trampoline)(ppu_context*);
+@@ -3751,19 +3930,30 @@ extern "C" void (*g_ppu_thread_entry_trampoline)(ppu_context*);
   * block; this is the same thing for the static path.
   *
   * ponytail: bump allocator, never freed. A thread's block is dead once it
@@ -47083,7 +47189,7 @@ index 11c34709..5f3f9fcb 100644
      if (g_tls_filesz) memcpy(vm_base + base, vm_base + g_tls_vaddr, g_tls_filesz);
      if (g_tls_memsz > g_tls_filesz)
          memset(vm_base + base + g_tls_filesz, 0, g_tls_memsz - g_tls_filesz);
-@@ -3783,9 +3923,13 @@ static void ppu_thread_entry_trampoline(ppu_context* ctx)
+@@ -3783,9 +3973,13 @@ static void ppu_thread_entry_trampoline(ppu_context* ctx)
                  code, (uint32_t)ctx->cia);
          return;
      }
@@ -47098,7 +47204,7 @@ index 11c34709..5f3f9fcb 100644
  }
  
  /* Install that trampoline without going through ppu_run().
-@@ -3863,6 +4007,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
+@@ -3863,6 +4057,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
  
      ppu_context ctx;
      memset(&ctx, 0, sizeof(ctx));
@@ -47106,7 +47212,7 @@ index 11c34709..5f3f9fcb 100644
      ctx.gpr[1]  = s_cb_sp;
      ctx.gpr[2]  = toc;
      ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
-@@ -3886,7 +4031,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
+@@ -3886,7 +4081,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
  #endif
      g_active_ctx = &ctx;
      fn(&ctx);
@@ -47115,7 +47221,7 @@ index 11c34709..5f3f9fcb 100644
      g_active_ctx = saved_active;
      return ctx.gpr[3];
  }
-@@ -3908,6 +4053,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
+@@ -3908,6 +4103,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
  
      ppu_context ctx;
      memset(&ctx, 0, sizeof(ctx));
@@ -47123,7 +47229,7 @@ index 11c34709..5f3f9fcb 100644
      ctx.gpr[1]  = s_cb_sp;
      ctx.gpr[2]  = toc;
      ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
-@@ -3926,7 +4072,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
+@@ -3926,7 +4122,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
  #endif
      g_active_ctx = &ctx;
      fn(&ctx);
@@ -47132,7 +47238,7 @@ index 11c34709..5f3f9fcb 100644
      g_active_ctx = saved_active;
      return ctx.gpr[3];
  }
-@@ -3959,6 +4105,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
+@@ -3959,6 +4155,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
  
      ppu_context ctx;
      memset(&ctx, 0, sizeof(ctx));
@@ -47140,7 +47246,7 @@ index 11c34709..5f3f9fcb 100644
      ctx.gpr[1] = stack_top;   /* stack pointer */
      ctx.gpr[2] = toc;         /* TOC base (r2) */
  
-@@ -4076,10 +4223,14 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
+@@ -4076,10 +4273,14 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
          fprintf(stderr, "[ppu] argc=%u argv=0x%08X\n", argc_n, argv_base);
      }
      fprintf(stderr, "[ppu] run: code 0x%08X, toc 0x%08X, sp 0x%08X\n", code, toc, stack_top);
@@ -47156,7 +47262,7 @@ index 11c34709..5f3f9fcb 100644
      return 0;
  }
  
-@@ -4174,3 +4325,33 @@ extern "C" void ppu_guest_callstack(const char* tag)
+@@ -4174,3 +4375,33 @@ extern "C" void ppu_guest_callstack(const char* tag)
  #endif
  }
  
@@ -48333,6 +48439,88 @@ index 00000000..42ed073c
 +    assert(uint32_t(call(fd,312).gpr[3])==0x8001002Au);
 +    puts("PASS: PPU directory-entry ABI, batching, bounds, errors, and EOF");
 +}
+diff --git a/runtime/prx/prx_loader.c b/runtime/prx/prx_loader.c
+index 278b9987..ff3e6bc1 100644
+--- a/runtime/prx/prx_loader.c
++++ b/runtime/prx/prx_loader.c
+@@ -28,7 +28,41 @@ typedef struct { uint32_t nid; uint32_t guest_addr; } prx_export_reg_entry;
+ static prx_export_reg_entry s_export_reg[PRX_EXPORT_REG_CAP];
+ static uint32_t             s_export_reg_n = 0;
+ 
++/* NID memo in front of the registry. ps3_hle_call asks prx_resolve_export on
++ * EVERY import call, not once per import, and most of inFAMOUS 2's hot imports
++ * are host handlers that no module exports, so each call walked the whole
++ * registry to find nothing (~0.4% of the main PPU thread on the tablet). The
++ * memo keeps the answer per NID, a found address or 0, in one 64-bit word
++ * ((nid << 32) | guest_addr; 0 = empty slot). Misses and every change to the
++ * registry take one lock and a change clears the memo inside it, so an answer
++ * the memo gives was the registry's answer at some point during the call. */
++#define PRX_NID_MEMO_BITS 10
++#define PRX_NID_MEMO_SIZE (1u << PRX_NID_MEMO_BITS)
++static uint64_t s_nid_memo[PRX_NID_MEMO_SIZE];
++static int      s_export_reg_lock = 0;
++static void export_reg_lock(void)
++{
++    while (__atomic_exchange_n(&s_export_reg_lock, 1, __ATOMIC_ACQUIRE))
++        while (__atomic_load_n(&s_export_reg_lock, __ATOMIC_RELAXED)) { }
++}
++static void export_reg_unlock(void) { __atomic_store_n(&s_export_reg_lock, 0, __ATOMIC_RELEASE); }
++static uint32_t nid_memo_slot(uint32_t nid) { return (nid * 2654435761u) >> (32 - PRX_NID_MEMO_BITS); }
++static void nid_memo_clear(void)
++{
++    for (uint32_t i = 0; i < PRX_NID_MEMO_SIZE; i++)
++        __atomic_store_n(&s_nid_memo[i], 0, __ATOMIC_RELAXED);
++}
++
++static void prx_export_register_locked(uint32_t nid, uint32_t guest_addr);
+ static void prx_export_register(uint32_t nid, uint32_t guest_addr)
++{
++    export_reg_lock();
++    prx_export_register_locked(nid, guest_addr);
++    nid_memo_clear();
++    export_reg_unlock();
++}
++
++static void prx_export_register_locked(uint32_t nid, uint32_t guest_addr)
+ {
+     /* Last writer wins if two modules export the same NID (matches the PS3
+      * loader's link order). Overwrite an existing entry rather than duplicate. */
+@@ -46,22 +80,31 @@ static void prx_export_register(uint32_t nid, uint32_t guest_addr)
+ 
+ uint32_t prx_resolve_export(uint32_t nid)
+ {
++    uint64_t* slot = &s_nid_memo[nid_memo_slot(nid)];
++    const uint64_t e = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
++    if (e && (uint32_t)(e >> 32) == nid) return (uint32_t)e;
++    export_reg_lock();
++    uint32_t a = 0;
+     for (uint32_t i = 0; i < s_export_reg_n; i++)
+-        if (s_export_reg[i].nid == nid)
+-            return s_export_reg[i].guest_addr;
+-    return 0;
++        if (s_export_reg[i].nid == nid) { a = s_export_reg[i].guest_addr; break; }
++    if (nid) __atomic_store_n(slot, ((uint64_t)nid << 32) | a, __ATOMIC_RELEASE);
++    export_reg_unlock();
++    return a;
+ }
+ 
+ uint32_t prx_export_registry_count(void) { return s_export_reg_n; }
+ 
+ static void prx_export_unregister(uint32_t nid, uint32_t guest_addr)
+ {
++    export_reg_lock();
+     for (uint32_t i = 0; i < s_export_reg_n; i++) {
+         if (s_export_reg[i].nid == nid && s_export_reg[i].guest_addr == guest_addr) {
+             s_export_reg[i] = s_export_reg[--s_export_reg_n];
+-            return;
++            break;
+         }
+     }
++    nid_memo_clear();
++    export_reg_unlock();
+ }
+ 
+ int prx_place_module(const prx_module* m, prx_register_fn reg)
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
 index 3addd485..2d0c4436 100644
 --- a/runtime/spu/spu_channels.c
@@ -56175,7 +56363,7 @@ index 44d51d68..5108c590 100644
                  size, addr); }
  
 diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
-index ee91099e..8763bb69 100644
+index ee91099e..72e1db82 100644
 --- a/runtime/syscalls/sys_ppu_thread.c
 +++ b/runtime/syscalls/sys_ppu_thread.c
 @@ -3,6 +3,7 @@
@@ -56208,7 +56396,30 @@ index ee91099e..8763bb69 100644
  #ifdef _WIN32
      /* Reserve stack for the STACK_OVERFLOW handler, same as main() does for the
       * main thread. Deep recompiled call chains DO overflow even a 256 MB stack
-@@ -281,6 +290,7 @@ uint64_t ppu_thread_register_main(void)
+@@ -270,17 +279,30 @@ void ydkj_release_pending_threads(void) {}
+  * (the loader sets it from PT_PROC_PARAM), else lv2's default, 1001. */
+ int32_t g_ppu_primary_prio = 1001;
+ 
++/* Raw host return address of each thread's last syscall/HLE dispatch
++ * (ppu_prof_stamp_ra, below). */
++extern uint32_t ppu_prof_resolve_host(void* ra);
++/* One cache line per thread: every syscall and HLE call of every guest thread
++ * stores here, and packed slots would bounce one line between their cores. */
++typedef struct { void* volatile ra; char pad[64 - sizeof(void*)]; } prof_ra_slot;
++static prof_ra_slot s_prof_ra_slots[PPU_THREAD_MAX] __attribute__((aligned(64)));
++static prof_ra_slot s_prof_main_slot __attribute__((aligned(64)));
++#define s_prof_ra(i)    (s_prof_ra_slots[(i)].ra)
++#define s_prof_main_ra  (s_prof_main_slot.ra)
++
+ uint64_t ppu_thread_register_main(void)
+ {
+     table_lock();
+     ppu_thread_info* t = &g_ppu_threads[0];
+     if (t->state == PPU_THREAD_STATE_FREE) {
+         memset(t, 0, sizeof(*t));
++        __atomic_store_n(&s_prof_ra(0), (void*)0, __ATOMIC_RELAXED);
+         t->ctx.thread_id = 1;
+         t->state    = PPU_THREAD_STATE_RUNNING;
          t->joinable = 0;                    /* nobody joins the main thread */
          t->priority = g_ppu_primary_prio;
          strncpy(t->name, "main", sizeof(t->name) - 1);
@@ -56216,7 +56427,87 @@ index ee91099e..8763bb69 100644
  #ifdef _WIN32
          t->finish_event = CreateEventA(NULL, TRUE, FALSE, NULL);
  #else
-@@ -430,6 +440,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+@@ -324,13 +346,25 @@ unsigned long long ppu_thread_cpu_us(unsigned tid)
+     (void)tid; return 0;
+ #endif
+ }
++/* The dispatchers (lv2_syscall, ps3_hle_call) stamp the raw host return
++ * address of every call here, one store; it is turned into the guest function
++ * (ppu_prof_resolve_host: a binary search over the whole function registry)
++ * only when something reads it, which is the diagnostics below. Resolving on
++ * every call cost ~0.3% of the main PPU thread on the tablet. A thread whose
++ * slot holds a raw address reads exactly what the old eager stamp stored. */
++static unsigned prof_pc_of(int idx, unsigned eager)
++{
++    void* ra = __atomic_load_n(&s_prof_ra(idx), __ATOMIC_RELAXED);
++    return ra ? (unsigned)ppu_prof_resolve_host(ra) : eager;
++}
++
+ /* Last syscall/HLE callsite of guest thread `tid` (see prof_pc). */
+ unsigned ppu_thread_prof_pc(unsigned tid)
+ {
+     if (tid < 2 || tid > PPU_THREAD_MAX) return 0;
+     ppu_thread_info* t = &g_ppu_threads[tid - 1];
+     if (t->state == PPU_THREAD_STATE_FREE) return 0;
+-    return t->prof_pc;
++    return prof_pc_of((int)tid - 1, t->prof_pc);
+ }
+ 
+ /* Profiler accessor: snapshot slot idx (0-based). Returns 1 if the slot holds
+@@ -345,12 +379,14 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
+     if (idx == 0 && t->state == PPU_THREAD_STATE_FREE) {
+         /* slot 0 stays FREE (the main thread never registers) -- serve its
+          * dispatcher breadcrumb here so the profiler sees tid 1. */
+-        *tid = 1; *cia = s_prof_main_pc; *name = "main";
+-        return s_prof_main_pc != 0;
++        void* ra = __atomic_load_n(&s_prof_main_ra, __ATOMIC_RELAXED);
++        unsigned pc = ra ? (unsigned)ppu_prof_resolve_host(ra) : s_prof_main_pc;
++        *tid = 1; *cia = pc; *name = "main";
++        return pc != 0;
+     }
+     if (t->state == PPU_THREAD_STATE_FREE) return 0;
+     *tid  = (unsigned)(idx + 1);
+-    { unsigned pp = __atomic_load_n(&t->prof_pc, __ATOMIC_RELAXED);
++    { unsigned pp = prof_pc_of(idx, __atomic_load_n(&t->prof_pc, __ATOMIC_RELAXED));
+       *cia = pp ? pp : (unsigned)t->ctx.cia; }
+     *name = t->name;
+     return 1;
+@@ -368,6 +404,26 @@ void ppu_prof_stamp(void* vctx, unsigned lr)
+     __atomic_store_n(&t->prof_pc, lr, __ATOMIC_RELAXED);
+ }
+ 
++/* ppu_prof_stamp with the host return address, resolved when read (above). */
++void ppu_prof_stamp_ra(void* vctx, void* ra)
++{
++    /* The registry inverse is built on the first resolve; do that here, on
++     * the first dispatch, as the eager stamp did, not later on whichever
++     * diagnostic thread happens to read first. */
++    static int s_inv_built = 0;
++    if (__builtin_expect(!__atomic_load_n(&s_inv_built, __ATOMIC_RELAXED), 0)) {
++        (void)ppu_prof_resolve_host(ra);
++        __atomic_store_n(&s_inv_built, 1, __ATOMIC_RELAXED);
++    }
++    char* p = (char*)vctx - offsetof(ppu_thread_info, ctx);
++    ppu_thread_info* t = (ppu_thread_info*)p;
++    if (!(t >= g_ppu_threads && t < g_ppu_threads + PPU_THREAD_MAX)) {
++        __atomic_store_n(&s_prof_main_ra, ra, __ATOMIC_RELAXED);
++        return;
++    }
++    __atomic_store_n(&s_prof_ra(t - g_ppu_threads), ra, __ATOMIC_RELAXED);
++}
++
+ /* Set by _sys_ppu_thread_create around its call into sys_ppu_thread_create:
+  * the new thread's TLS pointer (r13) and whether it waits for
+  * sys_ppu_thread_start. */
+@@ -397,6 +453,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+ 
+     ppu_thread_info* t = &g_ppu_threads[slot];
+     memset(t, 0, sizeof(*t));
++    __atomic_store_n(&s_prof_ra(slot), (void*)0, __ATOMIC_RELAXED);
+ 
+     /* Allocate guest stack */
+     uint32_t stack_addr = vm_stack_allocate(&g_vm_stack_alloc, stack_size);
+@@ -430,6 +487,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
          const char* name = (const char*)vm_to_host(name_addr);
          strncpy(t->name, name, sizeof(t->name) - 1);
          t->name[sizeof(t->name) - 1] = '\0';
@@ -56224,7 +56515,7 @@ index ee91099e..8763bb69 100644
      }
  
      /* Create synchronization for join */
-@@ -654,7 +665,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
+@@ -654,7 +712,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
  {
      uint64_t tid          = LV2_ARG_U64(ctx, 0);
      uint32_t status_addr  = LV2_ARG_PTR(ctx, 1);
@@ -56233,7 +56524,7 @@ index ee91099e..8763bb69 100644
  
      table_lock();
      ppu_thread_info* t = find_thread(tid);
-@@ -1280,6 +1291,7 @@ int64_t sys_ppu_thread_rename(ppu_context* ctx)
+@@ -1280,6 +1338,7 @@ int64_t sys_ppu_thread_rename(ppu_context* ctx)
          const char* name = (const char*)vm_to_host(name_addr);
          strncpy(t->name, name, sizeof(t->name) - 1);
          t->name[sizeof(t->name) - 1] = '\0';
@@ -56241,7 +56532,7 @@ index ee91099e..8763bb69 100644
      }
  
      table_unlock();
-@@ -1391,12 +1403,12 @@ static uint32_t td_rd32(uint32_t a)
+@@ -1391,18 +1450,18 @@ static uint32_t td_rd32(uint32_t a)
      const uint8_t* p = vm_base + a;
      return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
  }
@@ -56259,7 +56550,14 @@ index ee91099e..8763bb69 100644
          for (int i = 0; i < PPU_THREAD_MAX; i++) {
              ppu_thread_info* t = &g_ppu_threads[i];
              if (t->state != PPU_THREAD_STATE_RUNNING && t->state != PPU_THREAD_STATE_DETACHED) continue;
-@@ -1414,6 +1426,14 @@ static void* thread_dump_main(void* arg)
+             const ppu_context* c = &t->ctx;
+             fprintf(stderr, "[tdump] tid=%-3d %-28s lr=0x%08X sp=0x%08X prof=0x%08X chain:",
+-                    i + 1, t->name, (uint32_t)c->lr, (uint32_t)c->gpr[1], t->prof_pc);
++                    i + 1, t->name, (uint32_t)c->lr, (uint32_t)c->gpr[1], prof_pc_of(i, t->prof_pc));
+             uint32_t sp = (uint32_t)c->gpr[1];
+             for (int d = 0; d < 14 && sp; d++) {
+                 const uint32_t next = td_rd32(sp + 4);      /* low word of the 64-bit back chain */
+@@ -1414,6 +1473,14 @@ static void* thread_dump_main(void* arg)
          }
          fflush(stderr);
      }
@@ -56274,7 +56572,7 @@ index ee91099e..8763bb69 100644
      return NULL;
  }
  
-@@ -1447,6 +1467,8 @@ static void memdump_start(const char* spec)
+@@ -1447,6 +1514,8 @@ static void memdump_start(const char* spec)
          if (pthread_create(&th, NULL, memdump_main, r) == 0) pthread_detach(th); else free(r);
      }
  }
