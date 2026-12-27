@@ -1131,6 +1131,14 @@ void infamous2_android_setup(int* argc, char*** argv)
     set_default("PS3RECOMP_ENG_VC_SPARSE", "1");
     set_default("PS3RECOMP_ENG_LAZY_REFS", "1");
     set_default("PS3RECOMP_ENG_TEX_WGEN", "1");
+    /* Guest write tracking: pages under vertex/index/texture spans that stay
+     * the same go read-only (64 KB blocks, so mprotect does not split large
+     * folios), and an entry whose blocks were never written skips its hash.
+     * Verify run (=2): 2.6 M reuses, 0 missed, 0.01 faults a frame. Walking
+     * ABBA: fps 20.6 vs 20.2 (noise), total process CPU -2% (459/458 vs
+     * 469/468%), RSX thread 60-61 vs 65% busy; video clean. =0 = hashing. */
+    set_default("PS3RECOMP_ENG_WTRACK", "1");
+    set_default("PS3RECOMP_ENG_WTRACK_SHIFT", "16");
     /* Framebuffer fetch for the G-buffer decals that read their own target
      * (input attachments, raster-order access on Adreno): colour copies fall
      * from ~131 to 3-4 a frame and render passes from ~351 to ~67, +15-18% fps,
