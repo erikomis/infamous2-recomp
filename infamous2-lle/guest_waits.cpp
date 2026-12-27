@@ -42,6 +42,7 @@
  * timeout, and their mean length. */
 #include "ppu_recomp.h"
 #include "ps3emu/ps3_toggles.h"
+#include "rsx_ab.h"   /* PS3RECOMP_AB_PERIOD (toolkit libs/video) */
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -122,7 +123,7 @@ int knob()
     static thread_local unsigned n;
     if ((n++ & 255u) == 0 || cur.load(std::memory_order_relaxed) < 0)
         cur.store(ps3_toggle_get("PS3_GUEST_WAIT_EVENT", s_env), std::memory_order_relaxed);
-    return cur.load(std::memory_order_relaxed);
+    return rsx_ab_on() ? cur.load(std::memory_order_relaxed) : 0;   /* PS3RECOMP_AB_PERIOD: off half polls as the guest wrote it */
 }
 
 /* SPU DMA PUTs count as writes for the line watch too. cellGcmInit installs
