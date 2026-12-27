@@ -47,6 +47,14 @@ Original diffs in `infamous2-lle/patches/upstream-prs/`.
 - The toolkit's LittleBigPlanet WWS job-module path
   (`tools/lift_jobmods.py`), used here for inFAMOUS 2's 27 modules.
 
+## Code from other ports
+
+- [s7oth/new-marais-recomp-android](https://github.com/s7oth/new-marais-recomp-android)
+  and [ThiagoFraga761/infamous2-pc](https://github.com/ThiagoFraga761/infamous2-pc) (MIT):
+  the render-list builder job as host C (`infamous2-lle/spu_native_j204.c`, from
+  `natives/spu/job204_native.c`, which follows infamous2-pc's `work/port/ec5f_native.c`).
+  Only the toolkit glue is ours (`inf2_native_compat.h`, `spu_native_hook.c`).
+
 ## Tools
 
 - [RPCS3](https://github.com/RPCS3/rpcs3) — decryption of the player's own

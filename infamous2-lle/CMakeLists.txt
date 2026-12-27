@@ -360,12 +360,19 @@ if(PORT_ENABLE_SPU)
         # of those two regions, so it must be linked whenever the regions are;
         # it is the regions' arithmetic and takes their flags.
         # PS3_SPU_HLE_CULL=0 at run time leaves the regions' own code.
-        target_sources(${PROJECT_NAME} PRIVATE spu_hle_cull.c)
-        set_source_files_properties(spu_hle_cull.c PROPERTIES
+        # spu_native_hook.c: the same for the render-list builder job (jobmod_3af9ed8fe0d4, main 0x12C60),
+        # whose host code (spu_native_j204.c) is not region code: the hook switches the float mode around it.
+        target_sources(${PROJECT_NAME} PRIVATE spu_hle_cull.c spu_native_hook.c)
+        set_source_files_properties(spu_hle_cull.c spu_native_hook.c PROPERTIES
             INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
             COMPILE_OPTIONS "-O2;-frounding-math;-ffp-contract=off")
         if(PORT_SPU_REGIONS AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$|^armv8")
-            set_property(SOURCE ${SPU_REGION_SOURCES} spu_hle_cull.c APPEND PROPERTY COMPILE_DEFINITIONS SPU_REGIONS_NEON)
+            set_property(SOURCE ${SPU_REGION_SOURCES} spu_hle_cull.c spu_native_hook.c APPEND PROPERTY COMPILE_DEFINITIONS SPU_REGIONS_NEON)
+            # spu_native_j204.c + inf2_native_compat.h: the render-list builder as host C (from
+            # new-marais-recomp-android, MIT). The exact float helpers in the default float mode: never
+            # SPU_APPROX_FLOAT, no -frounding-math. PS3RECOMP_NATIVE_J204=0|1|2 (on by default on Android).
+            target_sources(${PROJECT_NAME} PRIVATE spu_native_j204.c)
+            set_source_files_properties(spu_native_j204.c PROPERTIES COMPILE_OPTIONS "-O2;-ffp-contract=off")
             message(STATUS "SPU regions:     ${SPU_REGION_COUNT} image(s), NEON")
         else()
             message(STATUS "SPU regions:     ${SPU_REGION_COUNT} image(s), off (hooks return 0)")

@@ -24,7 +24,7 @@ stays on the lifted code, which has the guard.
 --restore puts back the spu_recomp.c of every hooked module from the backup
 directory and deletes its spu_regions.c/json.
 
-NATIVE: region functions that host code stands in for (spu_hle_cull.c). The
+NATIVE: region functions that host code stands in for (spu_hle_cull.c, spu_native_hook.c). The
 region keeps its body under the name <region>_lifted and the region's own name
 becomes a call of the host function, which gets the region as its fallback. So
 every caller, the other regions and the hook alike, reaches the host code.
@@ -58,6 +58,11 @@ NATIVE = {
                  (0x6650, 0x6820, "4cf3f5bd646bce114d61e20dead6504541796c0f"),      # box through a matrix; box unpack
                  (0x6B60, 0x6B80, "51e584e0184c0a05c8a80ef9c8099c3f24181352")),     # two shuffle patterns
         "funcs": {0x4030: "inf2_spu_hle_cull_4030", 0x66F8: "inf2_spu_hle_cull_66f8"},
+    },
+    # the render-list builder, whole job (spu_native_j204.c through spu_native_hook.c): written from this image
+    "jobmod_3af9ed8fe0d4_e14ff0": {
+        "code": ((0x4000, 0x19B80, "3af9ed8fe0d4acff205fd65c400cb7ac2e820a3c"),),
+        "funcs": {0x12C60: "inf2_spu_native_j204_12c60"},
     },
 }
 NATIVE_BASE = 0x4000            # lift_jobmods.BASE

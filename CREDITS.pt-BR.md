@@ -47,6 +47,14 @@ Diffs originais em `infamous2-lle/patches/upstream-prs/`.
 - O caminho de módulos de job WWS do LittleBigPlanet no toolkit
   (`tools/lift_jobmods.py`), usado aqui para os 27 módulos do inFAMOUS 2.
 
+## Código de outros ports
+
+- [s7oth/new-marais-recomp-android](https://github.com/s7oth/new-marais-recomp-android)
+  e [ThiagoFraga761/infamous2-pc](https://github.com/ThiagoFraga761/infamous2-pc) (MIT):
+  o job que monta as listas de render em C nativo (`infamous2-lle/spu_native_j204.c`, a partir de
+  `natives/spu/job204_native.c`, que segue o `work/port/ec5f_native.c` do infamous2-pc).
+  Só a cola com o toolkit é nossa (`inf2_native_compat.h`, `spu_native_hook.c`).
+
 ## Ferramentas
 
 - [RPCS3](https://github.com/RPCS3/rpcs3) — descriptografia do EBOOT e do
