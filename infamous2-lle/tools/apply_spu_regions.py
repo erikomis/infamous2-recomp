@@ -35,6 +35,7 @@ import argparse
 import ast
 import hashlib
 import json
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -93,6 +94,59 @@ def native(regc, name, raw):
     regc.write_text(src)
     return n
 
+# Function starts of the toolkit's detector that are none. Its jump-table guess (find_spu_functions.py,
+# collect_jump_table_targets) tries every `ila` whose value is a code address as a table and reads what is there as
+# offsets from it. In the Edge geometry job `ila $r0, 0x63F0` is a return address, the "table" is instructions, and
+# (0x63F0 + word) & 0x3FFFF lands six times in code: once in the culling's vertex transform, five times in
+# edgeGeomSkinVertexes, two of them inside the four-weight blend loop. A start is an entry, so the loop was three
+# region functions tail-calling each other twice an iteration with the registers through the context. With
+# spu_regions.py --not-entries the function is one region again. (A real pointer to one of them would still work:
+# the lifted function is there and a region's indirect branch falls back to it.)
+REGION_NOT_ENTRIES = {
+    "jobmod_d0d15ec83992_ea2a0": (0xA580, 0xD6C0, 0xD6EC, 0xD790, 0xD808, 0xD8A8),
+}
+# The stages of the Edge geometry job that spu_hle_edge.c switches and checks (PS3_SPU_HLE_EDGE): function -> stage
+# (0 skinning, 1 triangle culling, 2 the culling's vertex transform).
+EDGE_STAGES = {
+    "jobmod_d0d15ec83992_ea2a0": {0xD0A8: 0, 0xA798: 1, 0xA3C8: 2},
+}
+
+
+def edge_stages(regc, report, name):
+    """Each stage's region keeps its body as <region>_body; the region's name becomes a call of ps3_spu_hle_edge,
+    which gets the body and the lifted function. So every caller reaches the switch. Idempotent."""
+    spec = EDGE_STAGES.get(name)
+    if not spec or not regc.exists():
+        return 0
+    src = regc.read_text()
+    funcs = json.loads(report.read_text())["functions"]
+    args = "(spu_context* ctx, uint8_t* ls, uint32_t csr)"
+    n = 0
+    for addr, stage in sorted(spec.items()):
+        fn = f"{name}_region_{addr:05X}"
+        lifted = f"{name}_spu_func_{addr:08X}"
+        if f"static uint32_t {fn}_body{args}\n{{" in src:
+            n += 1
+            continue
+        head = f"static uint32_t {fn}{args}\n{{"
+        i = src.find(head)
+        if i < 0:
+            print(f"{name}: no region for 0x{addr:X}: stage {stage} stays as it is")
+            continue
+        # the registers the region leaves for its callers, all four lanes: what the checker compares
+        live = sum(1 << int(r) for r, lanes in funcs[f"{addr:05X}"]["live_out"].items() if lanes == 15)
+        wrap = (f"/* apply_spu_regions.py: stage {stage} of the Edge geometry job (spu_hle_edge.c) */\n"
+                f"uint32_t ps3_spu_hle_edge(spu_context* ctx, uint8_t* ls, uint32_t csr, uint32_t (*region)(spu_context*, uint8_t*, uint32_t),\n"
+                f"                          void (*lifted)(spu_context*), int stage, uint64_t live_lo, uint64_t live_hi);\n"
+                f"void {lifted}(spu_context* ctx);\n"
+                f"static uint32_t {fn}_body{args};\n"
+                f"static uint32_t {fn}{args}\n{{\n    return ps3_spu_hle_edge(ctx, ls, csr, {fn}_body, {lifted}, {stage}, 0x{live & (2**64 - 1):016X}ull, 0x{live >> 64:016X}ull);\n}}\n"
+                f"static uint32_t {fn}_body{args}\n{{")
+        src = src[:i] + wrap + src[i + len(head):]
+        n += 1
+    regc.write_text(src)
+    return n
+
 
 def rebuild_consts(path):
     """JOBMOD_EXTRA and JOBMOD_GUARD from rebuild.py, without running it."""
@@ -105,7 +159,7 @@ def rebuild_consts(path):
                     extra.setdefault(mod, set()).update(int(x, 0) for x in addrs)
             elif name == "JOBMOD_GUARD":
                 for mod, guards in ast.literal_eval(node.value):
-                    guard.setdefault(mod, set()).update(g[0] for g in guards)
+                    guard.setdefault(mod, {}).update({g[0]: g[2] for g in guards})
     return extra, guard
 
 
@@ -113,6 +167,11 @@ def hook(srcc, prefix, report):
     """Make each lifted function that has a region start with its hook. Idempotent."""
     src = srcc.read_text()
     funcs = json.loads(report.read_text())["functions"]
+    # hooks of regions that are no longer there (a function that became part of another): out
+    def stale(m):
+        return "" if m.group(1) not in funcs else m.group(0)
+    src = re.sub(r"int %sregion_hook_([0-9A-F]+)\(spu_context\* ctx\);\n" % re.escape(prefix), stale, src)
+    src = re.sub(r"        if \(%sregion_hook_([0-9A-F]+)\(ctx\)\) return;   /\* spu_regions.py \*/\n" % re.escape(prefix), stale, src)
     n = 0
     for a in funcs:
         addr = int(a, 16)
@@ -164,6 +223,8 @@ def main():
         return
 
     extra, guard = rebuild_consts(root / "tools" / "rebuild.py")
+    # a toolkit whose spu_regions.py compiles a guarded branch (--insn-guard) and takes --not-entries
+    new_opts = "--not-entries" in (toolkit / "tools/spu_regions.py").read_text()
     sys.path.insert(0, str(toolkit / "tools"))
     import lift_jobmods as lj                       # noqa: E402
 
@@ -193,8 +254,16 @@ def main():
         cmd = [sys.executable, str(toolkit / "tools/spu_regions.py"), str(elf), "--symbol-prefix", name + "_",
                "--output", str(out), "--report", str(rep), "--all-calls",
                "--extra-funcs", ",".join("%x" % x for x in sorted(ex))]
-        if guard.get(name):
-            cmd += ["--skip-at", ",".join("%x" % x for x in sorted(guard[name]))]
+        g = guard.get(name, {})
+        # a plain predicate guards a conditional branch: compiled into the region. Other forms (":ret") and an older
+        # toolkit: the function stays on the lifted code, which has the guard
+        inl = {x: p for x, p in g.items() if new_opts and ":" not in p}
+        if inl:
+            cmd += ["--insn-guard", ",".join("%x=%s" % kv for kv in sorted(inl.items()))]
+        if set(g) - set(inl):
+            cmd += ["--skip-at", ",".join("%x" % x for x in sorted(set(g) - set(inl)))]
+        if new_opts and REGION_NOT_ENTRIES.get(name):
+            cmd += ["--not-entries", ",".join("%x" % x for x in REGION_NOT_ENTRIES[name])]
         try:
             r = subprocess.run(cmd, capture_output=True, text=True)
         finally:
@@ -205,6 +274,9 @@ def main():
         head = r.stdout.splitlines()[0] if r.stdout else ""
         n = hook(srcc, name + "_", rep)
         total += n
+        st = edge_stages(out, rep, name) if new_opts else 0
+        if st:
+            head += f"; {st} Edge stages"
         nat = native(out, name, raw)
         print(f"{name}: {head.split(': ', 1)[-1]}; {n} hooks" + (f"; {nat} host function(s)" if nat else ""))
     print(f"total: {total} hooks")

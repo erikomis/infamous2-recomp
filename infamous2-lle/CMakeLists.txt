@@ -337,6 +337,9 @@ if(PORT_ENABLE_SPU)
     if(SPU_REGION_SOURCES)
         option(PORT_SPU_REGIONS "Run the SPU regions (AArch64 NEON)" ON)
         list(LENGTH SPU_REGION_SOURCES SPU_REGION_COUNT)
+        # spu_hle_edge.c: the switch and the checker of the Edge geometry job's host-compiled stages
+        # (PS3_SPU_HLE_EDGE); the job's spu_regions.c calls it, and it is region code (same flags)
+        list(APPEND SPU_REGION_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/spu_hle_edge.c")
         target_sources(${PROJECT_NAME} PRIVATE ${SPU_REGION_SOURCES})
         set_source_files_properties(${SPU_REGION_SOURCES} PROPERTIES
             INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
