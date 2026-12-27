@@ -1071,6 +1071,13 @@ void infamous2_android_setup(int* argc, char*** argv)
      * PS3_ICALL_FAST=0 = the old paths. */
     set_default("PS3_COH_LOCKFREE", "1");
     set_default("PS3_ICALL_FAST", "1");
+    /* The SPU runtime's own cost per MFC command (toolkit spu_channels.c,
+     * PS3_SPURT): one fence per command where there were four, the MFC
+     * latches inline in the lifted code (PORT_SPU_CH_INLINE), resident
+     * overlays found before their bytes are compared, direct command
+     * entries. Walking A/B on the tablet: +3.6% fps, -2.3% process CPU.
+     * env.txt PS3_SPURT=0 = the old path. */
+    set_default("PS3_SPURT", "39");
     /* The SPU light and SSAO jobs as GPU passes (run.sh's defaults): the
      * Vulkan backend's light_pass/ssao_pass, the Metal ones' shaders in HLSL.
      * On the SPU threads they were most of a frame's CPU time on the tablet.

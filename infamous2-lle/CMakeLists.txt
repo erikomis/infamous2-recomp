@@ -322,6 +322,18 @@ if(SPU_SOURCES)
         set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SPU_QBYI_EXT)
         message(STATUS "SPU qbyi:        EXT for word-aligned counts (SPU_QBYI_EXT)")
     endif()
+    # PORT_SPU_CH_INLINE: the lifted code latches the MFC parameter channels
+    # (LSA, EAH, EAL, Size, TagID, WrTagMask) and reads the tag/atomic status
+    # in place instead of calling spu_wrch/spu_rdch (spu_helpers.h,
+    # SPU_CH_INLINE; runtime switch PS3_SPURT bit 1). Only the lifted
+    # spu_recomp.c files: other sources declare those functions themselves.
+    option(PORT_SPU_CH_INLINE "Lifted SPU code: MFC parameter channel latches inline" ${_port_spu_android_default})
+    if(PORT_SPU_CH_INLINE AND SPU_SOURCES)
+        set(_chinl_srcs ${SPU_SOURCES})
+        list(FILTER _chinl_srcs INCLUDE REGEX "/spu_recomp\\.c$")
+        set_property(SOURCE ${_chinl_srcs} APPEND PROPERTY COMPILE_DEFINITIONS SPU_CH_INLINE)
+        message(STATUS "SPU channels:    MFC parameter latches inline (SPU_CH_INLINE)")
+    endif()
     # PORT_SPU_OMIT_FP: the lifted SPU sources without a frame pointer (x29 is
     # one more register in functions that keep many SPU registers live; a
     # frame-pointer profile, simpleperf --call-graph fp, then loses their
