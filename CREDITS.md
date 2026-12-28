@@ -54,6 +54,10 @@ Original diffs in `infamous2-lle/patches/upstream-prs/`.
   the render-list builder job as host C (`infamous2-lle/spu_native_j204.c`, from
   `natives/spu/job204_native.c`, which follows infamous2-pc's `work/port/ec5f_native.c`).
   Only the toolkit glue is ours (`inf2_native_compat.h`, `spu_native_hook.c`).
+- [SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port) (MIT, Copyright (c) 2026 Sami Enazi):
+  the visibility job's culling-tree walker as host C (`infamous2-lle/spu_native_j210.c`, from
+  `natives/spu/job210_native.c`; his MIT notice is in the file). Ours: the region-code float path, record
+  types 10/13/14, the hardening, the live check and `infamous2-lle/tests/j210`.
 
 ## Tools
 

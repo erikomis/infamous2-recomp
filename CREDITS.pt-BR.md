@@ -54,6 +54,10 @@ Diffs originais em `infamous2-lle/patches/upstream-prs/`.
   o job que monta as listas de render em C nativo (`infamous2-lle/spu_native_j204.c`, a partir de
   `natives/spu/job204_native.c`, que segue o `work/port/ec5f_native.c` do infamous2-pc).
   Só a cola com o toolkit é nossa (`inf2_native_compat.h`, `spu_native_hook.c`).
+- [SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port) (MIT, Copyright (c) 2026 Sami Enazi):
+  o percorredor da árvore de culling do job de visibilidade em C nativo (`infamous2-lle/spu_native_j210.c`, a
+  partir de `natives/spu/job210_native.c`; o aviso MIT dele está no arquivo). Nosso: o caminho de float em código
+  de região, os tipos de registro 10/13/14, o endurecimento, a checagem ao vivo e `infamous2-lle/tests/j210`.
 
 ## Ferramentas
 

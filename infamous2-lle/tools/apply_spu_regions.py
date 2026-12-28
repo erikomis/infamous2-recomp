@@ -56,8 +56,9 @@ NATIVE = {
         "code": ((0x4030, 0x41C8, "fbd29bff6d4e381415f494fff6c8621aaebee942"),      # the visibility test
                  (0x6220, 0x6500, "3ad8f7f9bffc3a0b2922aff6e15d00c9d04f66b7"),      # box against the plane tree
                  (0x6650, 0x6820, "4cf3f5bd646bce114d61e20dead6504541796c0f"),      # box through a matrix; box unpack
-                 (0x6B60, 0x6B80, "51e584e0184c0a05c8a80ef9c8099c3f24181352")),     # two shuffle patterns
-        "funcs": {0x4030: "inf2_spu_hle_cull_4030", 0x66F8: "inf2_spu_hle_cull_66f8"},
+                 (0x6B60, 0x6B80, "51e584e0184c0a05c8a80ef9c8099c3f24181352"),      # two shuffle patterns
+                 (0x4000, 0x6D60, "867e5d2348b37c5d51c3ad041411b0d7fc9f4996")),     # the whole image: the walker (spu_native_j210.c)
+        "funcs": {0x4030: "inf2_spu_hle_cull_4030", 0x66F8: "inf2_spu_hle_cull_66f8", 0x4358: "inf2_spu_native_j210_4358"},
     },
     # the render-list builder, whole job (spu_native_j204.c through spu_native_hook.c): written from this image
     "jobmod_3af9ed8fe0d4_e14ff0": {
