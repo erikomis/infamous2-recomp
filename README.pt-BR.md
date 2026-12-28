@@ -1,4 +1,4 @@
-# inFAMOUS 2 — recompilação estática para PC (macOS)
+# inFAMOUS 2 — recompilação estática para macOS (e Android, experimental)
 
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
@@ -12,9 +12,13 @@ gráficos em Metal. Não é um emulador.
 **O jogo inicia, mostra os menus e as cutscenes, e New Marais é jogável**, a
 ~38-40 fps em Macs com Apple silicon nas execuções sem janela (o jogo não tem
 limite de 30 fps no gameplay). Baixe o app na
-[**release alpha v0.2.16**](https://github.com/erikomis/infamous2-recomp/releases/tag/v0.2.16)
+[**release alpha v0.2.24**](https://github.com/erikomis/infamous2-recomp/releases/tag/v0.2.24)
 e ele recompila o jogo a partir da sua própria cópia ([como](#baixar-e-jogar));
 a partir da v0.2.7, o app se atualiza sozinho.
+
+Desde dezembro de 2026 o mesmo jogo recompilado também é montado para
+**Android** (arm64, Vulkan). Essa versão é experimental e só pode ser
+montada a partir do código: nenhum APK foi publicado ([detalhes](#android-experimental)).
 
 | | |
 | --- | --- |
@@ -38,7 +42,8 @@ firmware em LLE e as correções que fizeram o primeiro jogo rodar no Mac. Veja
 
 > [!WARNING]
 > **Alpha, ainda não testado do começo ao fim.** O jogo roda do boot até as
-> primeiras missões de New Marais, só no macOS com Apple silicon. Ninguém
+> primeiras missões de New Marais no macOS com Apple silicon (e, de forma
+> experimental e mais lenta, num tablet Android). Ninguém
 > passou ainda de 1% da história, então missões mais adiante podem quebrar. O
 > que falta está no [ROADMAP.pt-BR.md](ROADMAP.pt-BR.md).
 
@@ -68,10 +73,11 @@ firmware em LLE e as correções que fizeram o primeiro jogo rodar no Mac. Veja
 | Pacotes de texturas e mais efeitos de imagem (claridade, curvas, predefinições de cor) | 🧪 desde a v0.2.8, falta testar com janela |
 | Saves e troféus (em `~/Library/Application Support`), gerenciador de saves no app | ✅ |
 | Dublagem e legendas em português do Brasil (padrão), outros idiomas que a sua cópia traz, DLC | ✅ |
-| O app: instalar, recompilar, jogar, ajustes, controles, saves, modo de depuração | ✅ [alpha v0.2.16](https://github.com/erikomis/infamous2-recomp/releases/tag/v0.2.16) |
+| O app: instalar, recompilar, jogar, ajustes, controles, saves, modo de depuração | ✅ [alpha v0.2.24](https://github.com/erikomis/infamous2-recomp/releases/tag/v0.2.24) |
 | O app se atualiza sozinho | ✅ desde a v0.2.7 (confirmado em 2026-10-23: a 0.2.7 se atualizou sozinha para a 0.2.9) |
 | Adicionar à Steam (Big Picture com o controle) | 🧪 desde a v0.2.7, falta testar com a Steam |
 | Jogo inteiro | ❓ ninguém passou ainda de 1% |
+| Android (arm64, Vulkan) | 🧪 experimental, só montada a partir do código (nenhum APK publicado); ~21,5-23 fps na caminhada por New Marais em 720p num tablet com Snapdragon 8s Gen 4, com a meta de 30 estáveis ([detalhes](#android-experimental)) |
 | Linux e Windows | ⏳ planejado |
 
 Detalhes e próximos passos em [ROADMAP.pt-BR.md](ROADMAP.pt-BR.md).
@@ -177,7 +183,67 @@ cerca de um segundo.
 | [<img src="launcher/docs/screenshots/home.png" width="420" alt="Início do launcher">](launcher/docs/screenshots/home.png) | [<img src="launcher/docs/screenshots/graphics.png" width="420" alt="Página de Gráficos do launcher">](launcher/docs/screenshots/graphics.png) |
 
 O CI gera o app para macOS, Windows e Linux a cada mudança (o jogo em si por
-enquanto só compila no macOS); os instaladores ainda não são assinados.
+enquanto só compila no macOS, além da versão experimental para Android, que é
+montada num Mac); os instaladores ainda não são assinados.
+
+## Android (experimental)
+
+Desde 2026-12-17 o jogo também é montado para Android (arm64), com gráficos
+em Vulkan. **É experimental e não há APK para baixar.** Ele é montado a
+partir do código num Mac que já recompilou o jogo a partir da cópia do
+próprio jogador, e depois instalado no aparelho por USB (`adb`), junto com os
+arquivos do jogo. O APK não leva dados do jogo nem chaves. Como montar:
+[`infamous2-lle/notes/android/README.md`](infamous2-lle/notes/android/README.md)
+(em inglês).
+
+Testado num aparelho só: um tablet Lenovo com Snapdragon 8s Gen 4 (Adreno
+825), em 720p.
+
+- **Funciona:** boot, menus, carregar um save e jogar em New Marais, com
+  controle (DualSense ou qualquer controle que o SDL reconheça) ou com os
+  controles na tela.
+- **Imagem:** os passes de luz e de SSAO rodam na GPU, como no Mac. As opções
+  que só existem no Metal (MetalFX, geração de quadros, resolução interna)
+  não se aplicam. A distância de desenho fica em 0,9 da do PS3, nunca menos.
+- **Velocidade:** ~13 fps no píer em 2026-12-18. Numa caminhada por script
+  de 240 s em New Marais (de uma execução para outra varia cerca de ±2 fps):
+  ~17 fps em 2026-12-23, ~19,5 fps na manhã de 2026-12-27 e ~21,5-23 fps à
+  noite.
+- **Meta:** 30 fps estáveis em 720p, com código mais rápido: sem geração de
+  quadros e sem cortar gráficos.
+
+O que subiu o fps em dezembro (cada mudança medida no tablet e conferida em
+vídeo, procurando piscadas e pontinhos escuros):
+
+- Agrupamento de draws no Vulkan, framebuffer fetch nos decals e threads
+  distribuídas por tipo de núcleo: ~13 -> ~20 fps no píer.
+- Um cache de texturas do tamanho certo para andar, nenhuma espera da GPU a
+  cada textura nova, e o congelamento em cerca de uma caminhada a cada quatro
+  corrigido (o RSX lia um buffer de comandos do Edge que a SPU ainda estava
+  preenchendo).
+- Passes só do Android sobre o código traduzido (tail calls diretas, as
+  proteções de memória numa tabela, registradores da SPU em variáveis locais)
+  e o skinning e o culling do Edge como uma região exata cada.
+- O job de SPU que monta a lista de render em C nativo (cerca de +7-9% de
+  fps), vindo de outros ports do inFAMOUS 2 (veja
+  [CREDITS.pt-BR.md](CREDITS.pt-BR.md)); um runtime de SPU mais enxuto a cada
+  comando de DMA (`PS3_SPURT`, +10% numa execução); helpers de SPU em NEON
+  inline (mesmos resultados, menos CPU nas SPUs).
+- A thread principal cochila em vez de girar em vão enquanto espera os jobs
+  de SPU (+7,4% de fps, -6,4% de CPU), e dados de vértice e de textura que não
+  mudaram pulam o hash (-2% de CPU).
+- Padrões mais frios, para esquentar menos o aparelho (dicas de energia,
+  power-gating da Adreno, timer slack).
+- Corrigido: a sombra de um prédio próximo deslizava com a câmera e sumia
+  quando o Cole escalava (o backend Vulkan ignorava o depth clamp que o jogo
+  pede para quem projeta sombra; o Metal respeita desde a v0.2.14).
+
+Em andamento: o job de SPU da animação dos personagens em C nativo, mais
+jobs em C nativo vindos de outros ports do inFAMOUS 2 com licença MIT, uma
+dica de taxa de quadros para a tela do Android e menos aquecimento. Testado e
+descartado: o driver Vulkan Turnip (pontinhos pretos na tela) e cortes só na
+thread do RSX (exatos, mas sem ganho de fps: o quadro espera a thread
+principal do PPU, que espera os jobs de SPU).
 
 ## Problemas conhecidos
 
@@ -187,6 +253,10 @@ enquanto só compila no macOS); os instaladores ainda não são assinados.
   estava ao contrário, e os mapas eram lidos por uma cópia 1,25x larga
   demais. As sombras duplicadas em alguns chãos de dia provavelmente tinham
   a mesma causa; ainda não foi confirmado com janela.
+- As sombras do sol perto de prédios podem parecer acompanhar o Cole em
+  algumas ruas, no Mac. Ainda não foi reproduzido; uma gravação de tela curta
+  ajuda. (Um defeito parecido no Android tinha outra causa e foi corrigido em
+  2026-12-27.)
 - Um travamento raro no carregamento da cidade: apareceu em 2 de 9
   execuções sem janela num Mac muito carregado, com e sem a correção das
   sombras da v0.2.12. Avise se acontecer com você.
@@ -205,7 +275,8 @@ enquanto só compila no macOS); os instaladores ainda não são assinados.
   do sol, sem limite, ficava negativo do lado oposto. Os passes de occlusion
   volume (a sombra suave de contato), desligados enquanto eram suspeitos,
   voltaram a ser desenhados desde a v0.2.8.
-- Windows e Linux ainda não são suportados.
+- Windows e Linux ainda não são suportados. O Android é experimental e não
+  tem APK publicado.
 - Com menos de uns 3 GB livres no disco o jogo mostra um erro de "espaço
   insuficiente" no boot, que na janela aparece só como tela preta.
 
@@ -220,15 +291,18 @@ O que está sendo feito agora (detalhes no [ROADMAP.pt-BR.md](ROADMAP.pt-BR.md))
   das sombras da v0.2.12; falta olhar com janela, de dia.
 - **O travamento raro no carregamento da cidade** (veja Problemas
   conhecidos): até agora só num Mac muito carregado.
+- **Sombras do sol que parecem acompanhar o Cole** nas ruas com prédios:
+  ainda não reproduzidas.
+- **Android a 30 fps estáveis** em 720p (hoje ~21,5-23 fps andando) e menos
+  aquecimento no aparelho: veja [Android](#android-experimental).
 - **MetalFX temporal, HDR (EDR) e TAA:** não começados; os temporais
   precisam de vetores de movimento.
 - **Windows e Linux:** planejados.
 - **Pull requests para o [ps3recomp](https://github.com/sp00nznet/ps3recomp):**
-  68 PRs do Erik já foram aceitos; o último lote, em 2026-10-26, levou quase
-  todas as rodadas 6 a 8 e a correção do polygon offset (#562). Alguns ainda
-  estão abertos (entre eles o #470 e o #545), mais a issue #546, uma proposta
-  de resolução interna, pacotes de texturas e mais ajustes de cor no
-  upstream.
+  74 PRs do Erik já foram aceitos, o último em 2026-11-21 (#785,
+  `PS3_UPSCALE=metalfx`). Dois mais novos estão abertos (#854 e #859), mais a
+  issue #546, uma proposta de resolução interna, pacotes de texturas e mais
+  ajustes de cor no upstream.
 
 ## Montar a partir do código
 
@@ -455,7 +529,8 @@ fps e coincidiu com travamentos.
 | `PS3_MODS_DUMP=<pasta>` | Grava cada textura de cor que o jogo envia, uma vez cada, como `<pasta>/<chave>.png` (o nome que um pacote usa), com uma linha em `<pasta>/textures.txt` (chave, tamanho, formato, endereço): extraia, edite, ponha num pacote |
 | `PS3_AA=fxaa` / `smaa` | Antisserrilhamento na imagem de 1280x720 do jogo, antes de qualquer ampliação: FXAA (o mais leve, um pouco suave) ou SMAA 1x (textos e texturas mais nítidos). Padrão desligado |
 | `PS3_SHARPEN=<0..1>` | nitidez adaptativa ao contraste (estilo AMD CAS) na resolução de saída; 0 (padrão) desliga |
-| `PS3_RES_SCALE=1.5\|2\|3` | Resolução interna: os render targets do jogo em 1,5x (1080p), 2x (1440p) ou 3x (4K) de 1280x720; 3D, efeitos, HUD e textos ficam mais nítidos. Aceita de 1 a 4 (ou `1080p`, `1440p`, `4k`); sem valor ou 1 é o caminho antigo. O que o código do PS3 lê de volta continua em 720p. Vale ao reiniciar (menu do jogo: Imagem > Resolução interna; launcher: Gráficos > Tela). Custo, New Marais headless: 43 fps em 1x, 36 em 1,5x, 32 em 2x, 16 em 3x |
+| `PS3_RES_SCALE=1.5\|2\|3` | Resolução interna: os render targets do jogo em 1,5x (1080p), 2x (1440p) ou 3x (4K) de 1280x720; 3D, efeitos, HUD e textos ficam mais nítidos. Aceita de 1 a 4 (ou `1080p`, `1440p`, `4k`); sem valor ou 1 é o caminho antigo. O que o código do PS3 lê de volta continua em 720p. Vale ao reiniciar (menu do jogo: Imagem > Resolução interna; launcher: Gráficos > Tela). Custo, New Marais headless: 43 fps em 1x, 36 em 1,5x, 32 em 2x, 16 em 3x. `auto` (no `main` desde 2026-12-11, ainda fora de release; launcher: Gráficos > Resolução interna > "Automática (a da tela)") escolhe o maior passo de um quarto cuja imagem ainda cabe na tela em tela cheia, ou na janela: uma tela de 1440p fica com 2x, mostrada 1:1 |
+| `PS3_DRAW_DISTANCE=<0.9..4>` | Objetos desenhados até essa vez mais longe (1 = a distância do PS3, o padrão no Mac; o Android usa 0,9, o mínimo permitido). O trabalho das SPUs cresce com o quadrado da distância. No `main` desde 2026-12-21, ainda fora de release |
 | `PS3_ASPECT=21:9\|32:9` | Ultrawide: as câmeras veem mais dos lados com a mesma visão vertical (hor+), a imagem é desenhada mais larga e preenche uma tela 21:9 (ou 32:9) sem faixas; o HUD fica em 16:9 no meio, e menus, quadrinhos e vídeos ganham faixas pretas ao lado. Sem valor (ou `16:9`) é o caminho antigo. Vale ao reiniciar (menu do jogo: Imagem > Proporção da tela; launcher: Gráficos > Tela). Combina com `PS3_RES_SCALE`. Custo, New Marais headless: 21:9 dentro do ruído do 16:9 (~37 fps nos dois), 32:9 ~33 fps |
 | `PS3_MESH_TRIM=1\|0` | O culling de triângulos do Edge geometry nas SPUs ("mesh trimming"). Sem valor: desligado enquanto `PS3_RES_SCALE` ou `PS3_ASPECT` escala a imagem, ligado em 1x como no PS3. Ele descarta todo triângulo pequeno demais para cobrir um pixel da grade 1280x720 do PS3, então numa resolução interna maior as malhas densas (rosto, orelhas e mãos do Cole) saíam cheias de buracos; o patch "Disable Mesh Trimming" do RPCS3 faz o mesmo que o valor padrão faz quando escalado. `1` sempre corta (a imagem antiga), `0` nunca. Precisa de um rebuild da tradução do jogo (o rebuild de release faz) |
 | `PS3_UPSCALE=metalfx` | ampliação espacial MetalFX de 1280x720 para o tamanho em pixels da janela (macOS 13+), em vez de só esticar a imagem. Onde não houver MetalFX, volta ao caminho normal com uma linha no log. Padrão desligada |
@@ -551,6 +626,7 @@ policy module `Wws_Job`, PARAM.SFO no boot e scripts de execução e captura.
 | [`infamous2-lle/`](infamous2-lle/README.md) | **Port atual.** Fork do inFAMOUS 1 + firmware em LLE. |
 | [`infamous2/`](infamous2/README.md) | Primeira tentativa, contra o ps3recomp upstream v0.14.0 com SPURS em HLE. Para antes do primeiro frame; fica como referência. Suas pastas locais `game/`, `fw/` e `vfs/` também são usadas pelo port atual. |
 | [`launcher/`](launcher/README.md) | O app de desktop (Tauri): instalar, recompilar, jogar, ajustes, saves. |
+| [`infamous2-lle/android/`](infamous2-lle/android/) | A versão experimental para Android: scripts de build e de empacotamento, a parte Java do app e os controles na tela. Notas em [`infamous2-lle/notes/android/`](infamous2-lle/notes/android/README.md). |
 | `tools/setup_toolkit.sh` | Clona o fork no commit usado e aplica os patches deste repositório. |
 | `docs/screenshots/` | A galeria do topo desta página. |
 

@@ -1,4 +1,4 @@
-# inFAMOUS 2 — static recompilation for PC (macOS)
+# inFAMOUS 2 — static recompilation for macOS (and Android, experimental)
 
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
@@ -12,9 +12,13 @@ graphics on Metal. It is not an emulator.
 **It boots, shows its menus and cutscenes, and New Marais is playable**, at
 ~38-40 fps on Apple silicon in headless runs (the game has no 30 fps cap in
 gameplay). Get the app from the
-[**v0.2.16 alpha release**](https://github.com/erikomis/infamous2-recomp/releases/tag/v0.2.16)
+[**v0.2.24 alpha release**](https://github.com/erikomis/infamous2-recomp/releases/tag/v0.2.24)
 and it rebuilds the game from your own copy ([how](#download-and-play)); from
 v0.2.7 on, the app updates itself.
+
+Since December 2026 the same recompiled game also builds for **Android**
+(arm64, Vulkan). That build is experimental and built from source only: no
+APK is published ([details](#android-experimental)).
 
 | | |
 | --- | --- |
@@ -37,7 +41,8 @@ running on the Mac. See [CREDITS.md](CREDITS.md).
 
 > [!WARNING]
 > **Alpha, not tested from start to finish yet.** The game runs from boot to
-> the first missions in New Marais, only on Apple silicon macOS. Nobody has
+> the first missions in New Marais on Apple silicon macOS (and, experimental
+> and slower, on one Android tablet). Nobody has
 > gone past 1% of the story yet, so later missions may break. What is missing
 > is in [ROADMAP.md](ROADMAP.md).
 
@@ -67,10 +72,11 @@ running on the Mac. See [CREDITS.md](CREDITS.md).
 | Texture packs and more image effects (clarity, curves, colour presets) | 🧪 since v0.2.8, waiting for a windowed test |
 | Saves and trophies (in `~/Library/Application Support`), saves manager in the app | ✅ |
 | Brazilian Portuguese dub and subtitles (default), other languages your copy ships, DLC | ✅ |
-| The app: install, rebuild, play, settings, controls, saves, debug mode | ✅ [v0.2.16 alpha](https://github.com/erikomis/infamous2-recomp/releases/tag/v0.2.16) |
+| The app: install, rebuild, play, settings, controls, saves, debug mode | ✅ [v0.2.24 alpha](https://github.com/erikomis/infamous2-recomp/releases/tag/v0.2.24) |
 | The app updates itself | ✅ since v0.2.7 (confirmed 2026-10-23: 0.2.7 updated itself to 0.2.9) |
 | Add to Steam (Big Picture with the controller) | 🧪 since v0.2.7, waiting for a test with Steam |
 | Whole game | ❓ nobody has gone past 1% yet |
+| Android (arm64, Vulkan) | 🧪 experimental, built from source only (no APK published); ~21.5-23 fps on the New Marais walk at 720p on a Snapdragon 8s Gen 4 tablet, aiming for a steady 30 ([details](#android-experimental)) |
 | Linux and Windows | ⏳ planned |
 
 Details and next steps in [ROADMAP.md](ROADMAP.md).
@@ -171,7 +177,62 @@ itself within about a second.
 | [<img src="launcher/docs/screenshots/home.en.png" width="420" alt="Launcher Home">](launcher/docs/screenshots/home.en.png) | [<img src="launcher/docs/screenshots/graphics.png" width="420" alt="Launcher Graphics page">](launcher/docs/screenshots/graphics.png) |
 
 CI builds it for macOS, Windows and Linux on every change (the game itself
-builds only on macOS so far); the installers are not signed yet.
+builds only on macOS so far, plus the experimental Android build, which is
+made on a Mac); the installers are not signed yet.
+
+## Android (experimental)
+
+Since 2026-12-17 the game also builds for Android (arm64) with graphics on
+Vulkan. **It is experimental and there is no APK to download.** It is built
+from source on a Mac that has already rebuilt the game from the player's own
+copy, then installed on the device over USB (`adb`) together with the game
+files. The APK carries no game data and no keys. How to build it:
+[`infamous2-lle/notes/android/README.md`](infamous2-lle/notes/android/README.md).
+
+Tested on one device only: a Lenovo tablet with a Snapdragon 8s Gen 4
+(Adreno 825), at 720p.
+
+- **Works:** boot, menus, loading a save and playing New Marais, with a
+  controller (DualSense or any pad SDL knows) or on-screen controls.
+- **Picture:** the light and SSAO passes run on the GPU, as on the Mac. The
+  Metal-only options (MetalFX, frame generation, internal resolution) do not
+  apply. Draw distance is 0.9 of the PS3's, never lower.
+- **Speed:** ~13 fps at the pier on 2026-12-18. On a scripted 240 s walk
+  through New Marais (one run to the next varies by about ±2 fps): ~17 fps
+  on 2026-12-23, ~19.5 fps on the morning of 2026-12-27 and ~21.5-23 fps
+  that evening.
+- **Target:** a steady 30 fps at 720p, from faster code: no frame generation
+  and no graphics cuts.
+
+What raised the fps in December (each change measured on the tablet, and
+checked on video for flicker and dark specks):
+
+- Vulkan draw batching, framebuffer fetch for the decals and threads placed
+  by core type: ~13 -> ~20 fps at the pier.
+- A texture cache sized for walking, no GPU wait per new texture, and the
+  freeze in about one walk in four fixed (the RSX read an Edge command
+  buffer the SPU was still filling).
+- Android-only passes over the lifted code (direct tail calls, the memory
+  guards in a table, SPU registers in locals) and the Edge geometry skinning
+  and culling as one exact region each.
+- The render-list builder SPU job as host C (about +7-9% fps), taken from
+  other inFAMOUS 2 ports (see [CREDITS.md](CREDITS.md)); a leaner SPU runtime
+  per DMA command (`PS3_SPURT`, +10% in one run); inline NEON SPU helpers
+  (same results, less SPU CPU).
+- The main thread naps instead of spinning while it waits on SPU jobs
+  (+7.4% fps, -6.4% CPU), and unchanged vertex and texture data skips its
+  hash (-2% CPU).
+- Cooler defaults, to heat the device less (power hints, Adreno
+  power-gating, timer slack).
+- Fixed: the shadow of a nearby building slid with the camera and vanished
+  as Cole climbed (the Vulkan backend ignored the game's depth clamp for
+  shadow casters; Metal has honoured it since v0.2.14).
+
+Being worked on: the character animation SPU job as host C, more host C
+jobs ported from other MIT-licensed inFAMOUS 2 ports, a frame-rate hint to
+the Android display, and less heat. Tried and dropped: the Turnip Vulkan
+driver (black dots on screen), and cuts to the RSX thread alone (exact, but
+no fps: the frame waits on the PPU main thread, which waits on SPU jobs).
 
 ## Known problems
 
@@ -181,6 +242,9 @@ builds only on macOS so far); the installers are not signed yet.
   maps were read through a copy 1.25x too wide. The doubled sun shadows on
   some ground in daylight most likely had the same cause; not confirmed in a
   window yet.
+- Sun shadows near buildings can seem to follow Cole in some streets on the
+  Mac. Not reproduced yet; a short screen recording of it helps. (A similar
+  bug on Android had another cause, fixed on 2026-12-27.)
 - A rare hang during the city load: seen in 2 of 9 headless runs on a
   heavily loaded Mac, with and without the v0.2.12 shadow fix. Report it if
   it happens to you.
@@ -199,7 +263,8 @@ builds only on macOS so far); the installers are not signed yet.
   went negative on the far side. The occlusion-volume passes (soft contact
   shadows), skipped while they were the suspect, are drawn again since
   v0.2.8.
-- Windows and Linux are not supported yet.
+- Windows and Linux are not supported yet. Android is experimental and has
+  no published APK.
 - With less than about 3 GB free on the disk the game shows a "not enough
   space" error at boot, which in the window is just a black screen.
 
@@ -214,14 +279,18 @@ What is being worked on now (details in [ROADMAP.md](ROADMAP.md)):
   shadow fix; waiting for a look in a window, in daylight.
 - **The rare city-load hang** (see Known problems): so far seen only on a
   heavily loaded Mac.
+- **Sun shadows that seem to follow Cole** in streets with buildings: not
+  reproduced yet.
+- **Android at a steady 30 fps** at 720p (now ~21.5-23 fps walking), and
+  less heat on the device: see [Android](#android-experimental).
 - **MetalFX temporal upscaling, HDR (EDR) and TAA:** not started; the
   temporal ones need motion vectors.
 - **Windows and Linux:** planned.
 - **Pull requests to [ps3recomp](https://github.com/sp00nznet/ps3recomp):**
-  68 of Erik's PRs have been merged; the latest batch, on 2026-10-26, took
-  most of rounds 6 to 8 and the polygon-offset fix (#562). A few are still
-  open (#470 and #545 among them), plus issue #546, a proposal for internal
-  resolution, texture packs and more grading upstream.
+  74 of Erik's PRs have been merged, the latest on 2026-11-21 (#785,
+  `PS3_UPSCALE=metalfx`). Two newer ones are open (#854 and #859), plus issue
+  #546, a proposal for internal resolution, texture packs and more grading
+  upstream.
 
 ## Building from source
 
@@ -446,7 +515,8 @@ class; it did not raise the frame rate in tests and coincided with hangs.
 | `PS3_MODS_DUMP=<dir>` | Writes every colour texture the game uploads, once each, as `<dir>/<key>.png` (the name a pack uses) with a line in `<dir>/textures.txt` (key, size, format, address): dump, edit, drop into a pack |
 | `PS3_AA=fxaa` / `smaa` | Anti-aliasing on the game's 1280x720 image, before any scaling: FXAA (cheapest, slightly soft) or SMAA 1x (sharper text and textures). Default off |
 | `PS3_SHARPEN=<0..1>` | contrast-adaptive sharpening (AMD CAS style) at the output resolution; 0 (default) is off |
-| `PS3_RES_SCALE=1.5\|2\|3` | Internal resolution: the game's render targets at 1.5x (1080p), 2x (1440p) or 3x (4K) of 1280x720; 3D, effects, HUD and text all get sharper. Any value 1..4 (or `1080p`, `1440p`, `4k`); unset or 1 is the old path. What the PS3 code reads back stays at 720p. Restart to change (in-game menu: Image > Internal resolution; launcher: Graphics > Display). Cost, headless New Marais: 43 fps at 1x, 36 at 1.5x, 32 at 2x, 16 at 3x |
+| `PS3_RES_SCALE=1.5\|2\|3` | Internal resolution: the game's render targets at 1.5x (1080p), 2x (1440p) or 3x (4K) of 1280x720; 3D, effects, HUD and text all get sharper. Any value 1..4 (or `1080p`, `1440p`, `4k`); unset or 1 is the old path. What the PS3 code reads back stays at 720p. Restart to change (in-game menu: Image > Internal resolution; launcher: Graphics > Display). Cost, headless New Marais: 43 fps at 1x, 36 at 1.5x, 32 at 2x, 16 at 3x. `auto` (on `main` since 2026-12-11, not in a release yet; launcher: Graphics > Internal resolution > "Automatic (matches the screen)") picks the largest quarter step whose picture still fits the screen in fullscreen, or the window: a 1440p screen gets 2x, shown 1:1 |
+| `PS3_DRAW_DISTANCE=<0.9..4>` | Objects drawn that much farther away (1 = the PS3's distance, the default on the Mac; Android uses 0.9, the lowest allowed). The SPU work grows with the square of the distance. On `main` since 2026-12-21, not in a release yet |
 | `PS3_ASPECT=21:9\|32:9` | Ultrawide: the cameras see more to the sides at the same vertical view (hor+), the picture renders that much wider and fills a 21:9 (or 32:9) screen with no bars; the HUD stays 16:9 in the middle, and menus, comics and movies get black bars beside them. Unset (or `16:9`) is the old path. Restart to change (in-game menu: Image > Aspect ratio; launcher: Graphics > Display). Combines with `PS3_RES_SCALE`. Cost, headless New Marais: 21:9 within the noise of 16:9 (~37 fps both), 32:9 ~33 fps |
 | `PS3_MESH_TRIM=1\|0` | Edge geometry's triangle culling on the SPUs ("mesh trimming"). Unset: off while `PS3_RES_SCALE` or `PS3_ASPECT` scales the picture, on at 1x as on a PS3. It drops every triangle too small to cover a pixel of the PS3's 1280x720 grid, so at a higher internal resolution the dense meshes (Cole's face, ears, hands) came out full of holes; RPCS3's "Disable Mesh Trimming" patch does the same as unset does when scaled. `1` always trims (the old picture), `0` never does. Needs a rebuild of the game's translation (the release rebuild does it) |
 | `PS3_UPSCALE=metalfx` | MetalFX spatial upscaling from 1280x720 to the window's pixel size (macOS 13+), instead of the layer's plain stretch. Falls back to the plain path, with a line in the log, where MetalFX is missing. Default off |
@@ -543,6 +613,7 @@ and capture scripts.
 | [`infamous2-lle/`](infamous2-lle/README.md) | **Current port.** inFAMOUS 1 fork + firmware LLE. |
 | [`infamous2/`](infamous2/README.md) | First attempt, against upstream ps3recomp v0.14.0 with SPURS in HLE. Stops before the first frame; kept as reference. Its local `game/`, `fw/` and `vfs/` folders are also used by the current port. |
 | [`launcher/`](launcher/README.md) | The desktop app (Tauri): install, rebuild, play, settings, saves. |
+| [`infamous2-lle/android/`](infamous2-lle/android/) | The experimental Android build: build and packaging scripts, the app's Java side and the on-screen controls. Notes in [`infamous2-lle/notes/android/`](infamous2-lle/notes/android/README.md). |
 | `tools/setup_toolkit.sh` | Clones the fork at the commit in use and applies this repository's patches. |
 | `docs/screenshots/` | The gallery at the top of this page. |
 
