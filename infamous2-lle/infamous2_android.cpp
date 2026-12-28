@@ -1115,6 +1115,11 @@ void infamous2_android_setup(int* argc, char*** argv)
      * in-run A/B +5.0% and +6.1% fps (25 of 32 segments); clean video.
      * PS3_SPU_NATIVE_EDGE=0 in env.txt turns it off. */
     set_default("PS3_SPU_NATIVE_EDGE", "1");
+    /* Native NEON BSP polygon clipper (spu_native_j220.c, b2ef5dd) stays OFF
+     * until it is proven like the other natives: a live compare against the
+     * regions with 0 differences, an fps win and a clean video. A wrong clip
+     * breaks geometry on screen. PS3_SPU_NATIVE_J220=1 in env.txt for testing. */
+    set_default("PS3_SPU_NATIVE_J220", "0");
     set_default("PS3RECOMP_VK_WINDOW", "1");
     set_default("PS3RECOMP_FULLSCREEN", "1");
     set_default("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
