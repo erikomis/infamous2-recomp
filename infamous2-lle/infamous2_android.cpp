@@ -1109,11 +1109,12 @@ void infamous2_android_setup(int* argc, char*** argv)
      * PS3RECOMP_VK_ASYNC_PIPE=1 in env.txt turns it on for testing. */
     set_default("PS3RECOMP_VK_ASYNC_PIPE", "0");
     set_default("PS3RECOMP_VK_ASYNC_THREADS", "2");
-    /* Native NEON Edge decode/encode/index (spu_native_edge.c) stays OFF until
-     * it is proven like the other natives: a live compare against the regions
-     * with 0 differences, an fps win and a clean video. A wrong Edge result
-     * breaks geometry on screen. PS3_SPU_NATIVE_EDGE=1 in env.txt for testing. */
-    set_default("PS3_SPU_NATIVE_EDGE", "0");
+    /* Native NEON Edge vertex decode / encode / index decode (spu_native_edge.c):
+     * on, proven like the other natives. Live compare against the regions
+     * (PS3_SPU_NATIVE_EDGE=2): 7.1 M calls in two walking runs, 0 differ;
+     * in-run A/B +5.0% and +6.1% fps (25 of 32 segments); clean video.
+     * PS3_SPU_NATIVE_EDGE=0 in env.txt turns it off. */
+    set_default("PS3_SPU_NATIVE_EDGE", "1");
     set_default("PS3RECOMP_VK_WINDOW", "1");
     set_default("PS3RECOMP_FULLSCREEN", "1");
     set_default("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
