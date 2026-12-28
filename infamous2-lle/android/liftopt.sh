@@ -49,7 +49,7 @@ run() {   # $1 pass, $2 apply|revert
     musttail)  "$T/gen_musttail.sh" $2 "$R" ;;
     liftopt)   "$PY" -I "$T/gen_liftopt.py" $2 "$R" ;;
     liftopt2)  "$PY" -I "$T/gen_liftopt2.py" $2 "$R" ;;
-    reglocals) "$T/gen_reglocals.sh" $2 "$R" none ;;
+    reglocals) "$T/gen_reglocals.sh" $2 "$R" full --skip func_0032E030,func_0029A8EC ;;
     spuopt)    if [ $2 = apply ]; then "$PY" -I "$T/gen_spuopt.py" apply "$R" --helpers "$TK/runtime/spu/spu_helpers.h"
                else "$PY" -I "$T/gen_spuopt.py" revert "$R"; fi ;;
     spinwait)  "$PY" -I "$T/gen_spinwait.py" $2 "$R" ;;

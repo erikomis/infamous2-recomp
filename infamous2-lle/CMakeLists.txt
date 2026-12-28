@@ -275,7 +275,7 @@ if(SPU_SOURCES)
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
         COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT)
     if(NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2")
+        set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;-fno-unwind-tables;-fno-asynchronous-unwind-tables;-fno-math-errno;-fno-trapping-math")
     endif()
     # PORT_SPU_APPROX_FLOAT: the lifted SPU code's float arithmetic in the host's
     # rounding (round to nearest) instead of the SPU's truncation -- a last-bit
@@ -366,7 +366,7 @@ if(PORT_ENABLE_SPU)
         target_sources(${PROJECT_NAME} PRIVATE ${SPU_REGION_SOURCES})
         set_source_files_properties(${SPU_REGION_SOURCES} PROPERTIES
             INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
-            COMPILE_OPTIONS "-O2;-frounding-math;-ffp-contract=off")
+            COMPILE_OPTIONS "-O3;-frounding-math;-ffp-contract=off;-fomit-frame-pointer;-fno-unwind-tables;-fno-asynchronous-unwind-tables;-fno-math-errno;-fno-trapping-math")
         # spu_hle_cull.c: host code for two whole functions of the visibility job
         # (jobmod_867e5d2348b3: the box unpack and the box-against-plane-tree
         # test). tools/apply_spu_regions.py (NATIVE) puts a call of it in front
@@ -380,14 +380,14 @@ if(PORT_ENABLE_SPU)
         target_sources(${PROJECT_NAME} PRIVATE spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c)
         set_source_files_properties(spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c PROPERTIES
             INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
-            COMPILE_OPTIONS "-O2;-frounding-math;-ffp-contract=off")
+            COMPILE_OPTIONS "-O3;-frounding-math;-ffp-contract=off;-fomit-frame-pointer;-fno-unwind-tables;-fno-asynchronous-unwind-tables;-fno-math-errno;-fno-trapping-math")
         if(PORT_SPU_REGIONS AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$|^armv8")
             set_property(SOURCE ${SPU_REGION_SOURCES} spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c APPEND PROPERTY COMPILE_DEFINITIONS SPU_REGIONS_NEON)
             # spu_native_j204.c + inf2_native_compat.h: the render-list builder as host C (from
             # new-marais-recomp-android, MIT). The exact float helpers in the default float mode: never
             # SPU_APPROX_FLOAT, no -frounding-math. PS3RECOMP_NATIVE_J204=0|1|2 (on by default on Android).
             target_sources(${PROJECT_NAME} PRIVATE spu_native_j204.c)
-            set_source_files_properties(spu_native_j204.c PROPERTIES COMPILE_OPTIONS "-O2;-ffp-contract=off")
+            set_source_files_properties(spu_native_j204.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off;-fomit-frame-pointer;-fno-unwind-tables;-fno-asynchronous-unwind-tables;-fno-math-errno;-fno-trapping-math")
             message(STATUS "SPU regions:     ${SPU_REGION_COUNT} image(s), NEON")
         else()
             message(STATUS "SPU regions:     ${SPU_REGION_COUNT} image(s), off (hooks return 0)")
@@ -532,7 +532,7 @@ if(MSVC)
         COMPILE_OPTIONS "/w;/bigobj")
 else()
     set_source_files_properties(${RECOMP_SOURCES} ${LLE_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "-w;-ffp-contract=off")
+        COMPILE_OPTIONS "-w;-ffp-contract=off;-g0;-fno-exceptions;-fno-rtti;-fno-unwind-tables;-fno-asynchronous-unwind-tables;-fomit-frame-pointer;-fno-math-errno;-fno-trapping-math")
 endif()
 
 # ---------------------------------------------------------------------------

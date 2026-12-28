@@ -13,7 +13,8 @@
 #  revert: puts the originals back (exact), after checking the files are still what apply wrote.
 #  check : md5 over all touched files.
 set -e
-mode=$1; R=${2:?usage: gen_reglocals.sh apply|revert|check <infamous2-lle dir> [dirty|full]}; M=${3:-dirty}
+mode=$1; R=${2:?usage: gen_reglocals.sh apply|revert|check <infamous2-lle dir> [dirty|full] [extra flags...]}; M=${3:-dirty}
+shift 3 2>/dev/null || true
 here=${0:A:h}
 cd $R
 H=( recompiled/ppu_recomp.h lle/*/*_recomp.h )
@@ -29,7 +30,7 @@ apply)
   grep -q 'PPU_MEMFAST (gen_memfast.sh)' recompiled/ppu_recomp.h || echo "note: gen_memfast.sh not applied: the PPU_DSO_LOCAL header block is left out"
   T=$(mktemp -d ${TMPDIR:-/tmp}/reglocals.XXXXXX)
   mkdir -p $T/in/recompiled; for f in $H $C; do mkdir -p $T/in/${f:h}; ln -s $R/$f $T/in/$f; done
-  $here/make_tree.sh $T/in $T/out $M 2>&1 | grep -E 'rewritten|left alone' | head -4
+  $here/make_tree.sh $T/in $T/out $M "$@" 2>&1 | grep -E 'rewritten|left alone' | head -4
   mkdir $B
   for f in $H $C; do
     [ -f $T/out/$f ] || { echo "missing output $f -- nothing changed"; rm -rf $B $T; exit 1; }
