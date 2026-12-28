@@ -1102,11 +1102,18 @@ void infamous2_android_setup(int* argc, char*** argv)
      * pair that killed a run is skipped on the next one. */
     set_default("PS3RECOMP_VK_PIPE_GUARD", r + "/cache/pipeguard");
     set_default("PS3RECOMP_VK_PIPELINE_CACHE", r + "/cache/vk_pipelines.bin");
-    /* Async Vulkan pipeline compilation: compile new shader/state variants on
-     * background worker threads (nice +4) so turning the camera or entering a
-     * new district never stalls the RSX thread on Adreno's LLVM compiler. */
-    set_default("PS3RECOMP_VK_ASYNC_PIPE", "1");
+    /* Async Vulkan pipeline compilation stays OFF by default: while a new
+     * pipeline compiles in the background its draws are skipped, so objects
+     * vanish or pop in for a few frames the first time they are seen. That is
+     * visible damage, so it fails the port's rule whatever it saves.
+     * PS3RECOMP_VK_ASYNC_PIPE=1 in env.txt turns it on for testing. */
+    set_default("PS3RECOMP_VK_ASYNC_PIPE", "0");
     set_default("PS3RECOMP_VK_ASYNC_THREADS", "2");
+    /* Native NEON Edge decode/encode/index (spu_native_edge.c) stays OFF until
+     * it is proven like the other natives: a live compare against the regions
+     * with 0 differences, an fps win and a clean video. A wrong Edge result
+     * breaks geometry on screen. PS3_SPU_NATIVE_EDGE=1 in env.txt for testing. */
+    set_default("PS3_SPU_NATIVE_EDGE", "0");
     set_default("PS3RECOMP_VK_WINDOW", "1");
     set_default("PS3RECOMP_FULLSCREEN", "1");
     set_default("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
