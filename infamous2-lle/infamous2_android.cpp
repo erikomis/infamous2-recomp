@@ -1102,6 +1102,11 @@ void infamous2_android_setup(int* argc, char*** argv)
      * pair that killed a run is skipped on the next one. */
     set_default("PS3RECOMP_VK_PIPE_GUARD", r + "/cache/pipeguard");
     set_default("PS3RECOMP_VK_PIPELINE_CACHE", r + "/cache/vk_pipelines.bin");
+    /* Async Vulkan pipeline compilation: compile new shader/state variants on
+     * background worker threads (nice +4) so turning the camera or entering a
+     * new district never stalls the RSX thread on Adreno's LLVM compiler. */
+    set_default("PS3RECOMP_VK_ASYNC_PIPE", "1");
+    set_default("PS3RECOMP_VK_ASYNC_THREADS", "2");
     set_default("PS3RECOMP_VK_WINDOW", "1");
     set_default("PS3RECOMP_FULLSCREEN", "1");
     set_default("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
