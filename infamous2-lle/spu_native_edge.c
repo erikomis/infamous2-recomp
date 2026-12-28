@@ -15,11 +15,25 @@
  * the fast path. Rare edge cases (selector >= 12, exponent 255) temporarily
  * restore the caller's FPCR and run the exact spu_helpers.h path.
  *
- * Runtime switches (all default 1):
- *   PS3_SPU_NATIVE_EDGE=0|1|stats
- *   PS3_SPU_NATIVE_EDGE_DEC=0|1
- *   PS3_SPU_NATIVE_EDGE_ENC=0|1
- *   PS3_SPU_NATIVE_EDGE_IDX=0|1
+ * Runtime switches:
+ *   PS3_SPU_NATIVE_EDGE=0|1|2|stats   default 0 (the regions); the Android setup sets its own default.
+ *       2 = live compare: the native runs on a copy of LS and of the 128 registers, then the region runs on the
+ *       real state and its result stands. 0x4448 / 0xC7B8 (whole functions): all 256 KB of LS, pc and
+ *       r0, r1, r3, r80-r127 are compared; the volatile registers (r2, r4-r79) are counted apart (the native
+ *       leaves them as they were, the region leaves scratch: the SPU ABI's callers do not read them).
+ *       0x99E8 (the chunk before 0x98B0 of the function at 0x9780): all of LS when the region reaches 0x98B0
+ *       (apply_spu_regions.py RESUME, mode 2 calls inf2_spu_native_resume_check there).
+ *       A difference is logged (the first PS3_SPU_NATIVE_EDGE_SHOW, default 8) and counted; a line of totals
+ *       every PS3_SPU_NATIVE_EDGE_EVERY compared calls (default 20000) and at exit.
+ *       PS3_SPU_NATIVE_EDGE_DUMP=<dir>: the entry state of the first 8 differing calls (128 registers, then LS)
+ *       for the host replay (tests/edge_native).
+ *   PS3_SPU_NATIVE_EDGE_DEC=0|1, _ENC=0|1, _IDX=0|1: one kernel off (default 1 when the switch is on).
+ *   PS3RECOMP_AB_PERIOD with PS3RECOMP_AB_SCOPE=new: in-run A/B of mode 1 (native in one half, the regions in
+ *       the other; every older switch stays as it is).
+ *
+ * Every guest offset and count is checked against the 256 KB local store before anything is written (an
+ * unmodelled or out-of-range call returns 0 and the region runs); the kernels touch only LS and the registers
+ * (no channel, no DMA).
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -28,8 +42,19 @@
 
 #include "spu_region.h"
 
+typedef uint32_t (*inf2_region_fn)(spu_context* ctx, uint8_t* ls, uint32_t csr);
+typedef uint32_t (*inf2_region_resume_fn)(spu_context* ctx, uint8_t* ls, uint32_t csr, int mode);
+uint32_t inf2_spu_native_edge_04448(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
+uint32_t inf2_spu_native_edge_099e8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_resume_fn lifted);
+uint32_t inf2_spu_native_edge_0c7b8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
+void inf2_spu_native_resume_check(spu_context* ctx, uint8_t* ls, uint32_t entry);
+
 #if SPU_REGIONS_OK && defined(__aarch64__)
 #include <arm_neon.h>
+#include <pthread.h>
+#ifndef INF2_EDGE_HOST_TEST
+#include "rsx_ab.h"                 /* toolkit libs/video: PS3RECOMP_AB_PERIOD, PS3RECOMP_AB_SCOPE=new */
+#endif
 
 #define LSM 0x3FFFFu
 #define LSQ 0x3FFF0u
@@ -49,15 +74,24 @@ static inline __attribute__((unused)) void edge_nat_unused(void)
 }
 
 /* ------------------------------------------------------------------ mode / stats */
-static int s_init;
+static int s_mode;                                  /* 0 off, 1 on, 2 live compare */
 static int s_en_dec = 1, s_en_enc = 1, s_en_idx = 1, s_stats = 0;
 static unsigned long long s_calls[3], s_fb[3];
+/* live compare: calls compared, differing (LS, pc or r0/r1/r3/r80-r127), declined by the native, volatile-only */
+static unsigned long long s_cmp[3], s_bad[3], s_vol[3];
+static unsigned s_show = 8, s_every = 20000;
+static const char* s_dump;
 
-static void edge_nat_atexit(void)
+static void edge_nat_totals(void)
 {
-    fprintf(stderr,
-            "[edge native] dec=%llu (fb=%llu) | enc=%llu (fb=%llu) | idx=%llu (fb=%llu)\n",
-            s_calls[0], s_fb[0], s_calls[1], s_fb[1], s_calls[2], s_fb[2]);
+    if (s_mode == 2)
+        fprintf(stderr, "[edge native] compared dec %llu (%llu differ, %llu declined, %llu volatile-only) | "
+                "enc %llu (%llu differ, %llu declined) | idx %llu (%llu differ, %llu declined, %llu volatile-only)\n",
+                s_cmp[0], s_bad[0], s_fb[0], s_vol[0], s_cmp[1], s_bad[1], s_fb[1],
+                s_cmp[2], s_bad[2], s_fb[2], s_vol[2]);
+    else
+        fprintf(stderr, "[edge native] dec=%llu (fb=%llu) | enc=%llu (fb=%llu) | idx=%llu (fb=%llu)\n",
+                s_calls[0], s_fb[0], s_calls[1], s_fb[1], s_calls[2], s_fb[2]);
 }
 
 /* ------------------------------------------------------------------ exact helpers */
@@ -255,9 +289,11 @@ static __attribute__((cold, noinline)) void edge_nat_init(void)
     }
 
     const char* e = getenv("PS3_SPU_NATIVE_EDGE");
+    s_mode = 0;
     if (e && *e) {
-        if (!strcmp(e, "0") || !strcmp(e, "off")) s_en_dec = s_en_enc = s_en_idx = 0;
-        else if (!strcmp(e, "stats")) s_stats = 1;
+        if (!strcmp(e, "stats")) { s_mode = 1; s_stats = 1; }
+        else if (!strcmp(e, "check")) s_mode = 2;
+        else { s_mode = atoi(e); if (s_mode < 0 || s_mode > 2) s_mode = 0; }
     }
     const char* ed = getenv("PS3_SPU_NATIVE_EDGE_DEC");
     if (ed && *ed) s_en_dec = atoi(ed) != 0;
@@ -265,14 +301,28 @@ static __attribute__((cold, noinline)) void edge_nat_init(void)
     if (ee && *ee) s_en_enc = atoi(ee) != 0;
     const char* ei = getenv("PS3_SPU_NATIVE_EDGE_IDX");
     if (ei && *ei) s_en_idx = atoi(ei) != 0;
-    if (s_stats) atexit(edge_nat_atexit);
-    __atomic_store_n(&s_init, 1, __ATOMIC_RELEASE);
+    if (!s_mode) s_en_dec = s_en_enc = s_en_idx = 0;
+    const char* sh = getenv("PS3_SPU_NATIVE_EDGE_SHOW");
+    if (sh && *sh) s_show = (unsigned)atoi(sh);
+    const char* ev = getenv("PS3_SPU_NATIVE_EDGE_EVERY");
+    if (ev && *ev && atoi(ev) > 0) s_every = (unsigned)atoi(ev);
+    s_dump = getenv("PS3_SPU_NATIVE_EDGE_DUMP");
+    if (s_dump && !*s_dump) s_dump = NULL;
+    if (s_mode == 2) s_stats = 1;
+    if (s_stats) atexit(edge_nat_totals);
+    fprintf(stderr, "[edge native] Edge vertex decode/encode/index decode: %s (dec %d enc %d idx %d)\n",
+            s_mode == 2 ? "live compare" : s_mode ? "on" : "off (PS3_SPU_NATIVE_EDGE=0)", s_en_dec, s_en_enc, s_en_idx);
 }
+
+static pthread_once_t s_once = PTHREAD_ONCE_INIT;
+static int s_ready;
 
 static inline void edge_nat_ensure_init(void)
 {
-    if (SPR_UNLIKELY(!__atomic_load_n(&s_init, __ATOMIC_ACQUIRE)))
-        edge_nat_init();
+    if (SPR_UNLIKELY(!__atomic_load_n(&s_ready, __ATOMIC_ACQUIRE))) {
+        pthread_once(&s_once, edge_nat_init);
+        __atomic_store_n(&s_ready, 1, __ATOMIC_RELEASE);
+    }
 }
 
 /* ================================================================== 0x04448: vertex decompression */
@@ -446,13 +496,11 @@ static void dec_fast_uv_neon(uint8_t* ls, uint32_t rec, uint32_t stride,
     }
 }
 
-int inf2_spu_native_edge_dec(spu_context* ctx, uint8_t* ls, uint32_t csr)
+static int edge_dec(u128* const gpr, uint8_t* ls, uint32_t csr)
 {
-    edge_nat_ensure_init();
-    if (!s_en_dec) return 0;
-    u128* const gpr = ctx->gpr;
     const uint32_t S = gpr[3]._u32[0], T = gpr[4]._u32[0], D = gpr[5]._u32[0], sp = gpr[1]._u32[0];
-    if ((sp & 15u) || sp < 0x400u || sp + 0x20u > SPU_LS_SIZE || (S & 15u) || S + 0x180u > SPU_LS_SIZE) {
+    /* every bound as `x > LIMIT - k`: no u32 wraparound for a guest value near 4 GB */
+    if ((sp & 15u) || sp < 0x400u || sp > SPU_LS_SIZE - 0x20u || (S & 15u) || S > SPU_LS_SIZE - 0x180u) {
         if (s_stats) __atomic_fetch_add(&s_fb[0], 1, __ATOMIC_RELAXED);
         return 0;
     }
@@ -555,7 +603,6 @@ int inf2_spu_native_edge_dec(spu_context* ctx, uint8_t* ls, uint32_t csr)
     gpr[81] = lq(ls, sp - 0x20u);
     gpr[82] = lq(ls, sp - 0x30u);
     gpr[0]  = lq(ls, sp + 0x10u);
-    if (s_stats) __atomic_fetch_add(&s_calls[0], 1, __ATOMIC_RELAXED);
     return 1;
 }
 
@@ -629,11 +676,8 @@ static inline int has_exp255_xyz(uint32x4_t v)
     return (vgetq_lane_u32(eq, 0) | vgetq_lane_u32(eq, 1) | vgetq_lane_u32(eq, 2)) != 0u;
 }
 
-int inf2_spu_native_edge_enc(spu_context* ctx, uint8_t* ls, uint32_t csr)
+static int edge_enc(u128* const gpr, uint8_t* ls, uint32_t csr)
 {
-    edge_nat_ensure_init();
-    if (!s_en_enc) return 0;
-    u128* const gpr = ctx->gpr;
     const uint32_t S = gpr[81]._u32[0], O = gpr[82]._u32[0], n2 = gpr[33]._u32[0];
     if (gpr[27]._u32[0] != S + 16u || !q_eq(gpr[37], 0x003FF800u, 0x003FF800u, 0x003FF800u, 0x003FF800u) ||
         !q_eq(gpr[44], 0x03030303u, 0x03030303u, 0x03030303u, 0x03030303u) ||
@@ -646,7 +690,8 @@ int inf2_spu_native_edge_enc(spu_context* ctx, uint8_t* ls, uint32_t csr)
         if (s_stats) __atomic_fetch_add(&s_fb[1], 1, __ATOMIC_RELAXED);
         return 0;
     }
-    if (!n2 || (n2 & 1u) || n2 > 0x2000u || (S & 15u) || S + 0x180u > SPU_LS_SIZE) {
+    if (!n2 || (n2 & 1u) || n2 > 0x2000u || (S & 15u) || S > SPU_LS_SIZE - 0x180u ||
+        O >= SPU_LS_SIZE || ENC_OUT_QUADS(O, n2) > SPU_LS_SIZE) {
         if (s_stats) __atomic_fetch_add(&s_fb[1], 1, __ATOMIC_RELAXED);
         return 0;
     }
@@ -704,7 +749,6 @@ int inf2_spu_native_edge_enc(spu_context* ctx, uint8_t* ls, uint32_t csr)
         enc_exact(ls, &k, 0u, n2, csr);
     }
     enc_tail(ls, &k, csr);
-    if (s_stats) __atomic_fetch_add(&s_calls[1], 1, __ATOMIC_RELAXED);
     return 1;
 }
 
@@ -723,11 +767,14 @@ static uint64_t idx_tab_hash(const uint8_t* p)
 static int idx_tables_ok(const uint8_t* ls)
 {
     const uint8_t* p = ls + IDX_TAB_LO;
-    if (__builtin_expect(__atomic_load_n(&g_idx_tab_ok, __ATOMIC_ACQUIRE) != 0, 1))
+    if (__builtin_expect(__atomic_load_n(&g_idx_tab_ok, __ATOMIC_ACQUIRE) == 1, 1))
         return memcmp(p, g_idx_tab, sizeof g_idx_tab) == 0;
     if (idx_tab_hash(p) != IDX_TAB_HASH) return 0;
-    memcpy(g_idx_tab, p, sizeof g_idx_tab);
-    __atomic_store_n(&g_idx_tab_ok, 1, __ATOMIC_RELEASE);
+    int z = 0;                          /* one thread fills the copy (0 -> 2 -> 1); the others go by the hash */
+    if (__atomic_compare_exchange_n(&g_idx_tab_ok, &z, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        memcpy(g_idx_tab, p, sizeof g_idx_tab);
+        __atomic_store_n(&g_idx_tab_ok, 1, __ATOMIC_RELEASE);
+    }
     return 1;
 }
 
@@ -736,13 +783,12 @@ static inline int idx_disjoint(uint32_t alo, uint32_t ahi, uint32_t blo, uint32_
     return ahi <= blo || bhi <= alo;
 }
 
-int inf2_spu_native_edge_idx(spu_context* ctx, uint8_t* ls)
+static int edge_idx(u128* const gpr, uint8_t* ls)
 {
-    edge_nat_ensure_init();
-    if (!s_en_idx) return 0;
-    u128* const gpr = ctx->gpr;
     const uint32_t S = gpr[3]._u32[0], B = gpr[4]._u32[0], sp = gpr[1]._u32[0];
-    if ((S & 15u) || (B & 15u) || (sp & 15u) || S + 0x1B0u > SPU_LS_SIZE || B + 16u > SPU_LS_SIZE) {
+    /* B > LS - 16, not B + 16 > LS: B near 4 GB wrapped past the old test and the stores at ls + B went outside LS */
+    if ((S & 15u) || (B & 15u) || (sp & 15u) || sp >= SPU_LS_SIZE ||
+        S > SPU_LS_SIZE - 0x1B0u || B > SPU_LS_SIZE - 16u) {
         if (s_stats) __atomic_fetch_add(&s_fb[2], 1, __ATOMIC_RELAXED);
         return 0;
     }
@@ -768,7 +814,7 @@ int inf2_spu_native_edge_idx(spu_context* ctx, uint8_t* ls)
         const uint32_t whi = v_end > CODES + 16u * q3 ? v_end : CODES + 16u * q3;
         const uint32_t wend = whi > END ? whi : END;
         if (!idx_disjoint(B, wend, S + 0x50u, S + 0x60u) || !idx_disjoint(B, wend, S + 0x1A0u, S + 0x1B0u) ||
-            !idx_disjoint(B, wend, 0x4000u, 0xF6B0u) || !idx_disjoint(B, wend, sp - 0x400u, sp + 0x40u)) {
+            !idx_disjoint(B, wend, 0x4000u, 0xF6B0u) || !idx_disjoint(B, wend, sp >= 0x400u ? sp - 0x400u : 0u, sp + 0x40u)) {
             if (s_stats) __atomic_fetch_add(&s_fb[2], 1, __ATOMIC_RELAXED);
             return 0;
         }
@@ -874,8 +920,269 @@ int inf2_spu_native_edge_idx(spu_context* ctx, uint8_t* ls)
     }
 
     ls_w32(ls, S + 0x58u, END);
-    if (s_stats) __atomic_fetch_add(&s_calls[2], 1, __ATOMIC_RELAXED);
+    gpr[3] = V4(S, 0u, 0u, 0u);         /* as the region leaves it (its exit writes the scalar r3 back as one word) */
     return 1;
 }
 
+/* ================================================================== entries, modes, live compare */
+static inline int edge_ab(void)
+{
+#ifdef INF2_EDGE_HOST_TEST
+    return 1;
+#else
+    return rsx_ab_period() <= 0.0 || rsx_ab_new_on();
+#endif
+}
+
+typedef struct {
+    uint8_t* ls;                        /* the native's copy of LS (SPU_LS_SIZE + 16) */
+    u128 gpr[128];                      /* the native's copy of the registers */
+    u128 gpr_in[128];                   /* the entry registers (for a dump) */
+    int armed;                          /* 099E8: the copy waits for the region to reach 0x98B0 */
+    int took;                           /* the native took the call */
+    uint32_t pc;                        /* the native's next pc */
+} EdgeCmp;
+static _Thread_local EdgeCmp* t_cmp;
+static _Thread_local uint8_t* t_entry;      /* the region's entry LS, kept only with PS3_SPU_NATIVE_EDGE_DUMP */
+static unsigned s_shown, s_dumped;
+
+static void edge_keep_entry(const uint8_t* ls)
+{
+    if (!s_dump) return;
+    if (!t_entry && posix_memalign((void**)&t_entry, 64, SPU_LS_SIZE) != 0) t_entry = NULL;
+    if (t_entry) memcpy(t_entry, ls, SPU_LS_SIZE);
+}
+
+static EdgeCmp* edge_cmp_buf(void)
+{
+    if (SPR_UNLIKELY(!t_cmp)) {
+        EdgeCmp* c = (EdgeCmp*)calloc(1, sizeof *c);
+        if (!c) return NULL;
+        if (posix_memalign((void**)&c->ls, 64, SPU_LS_SIZE + 64) != 0) { free(c); return NULL; }
+        t_cmp = c;
+    }
+    return t_cmp;
+}
+
+#ifdef INF2_EDGE_HOST_TEST
+#include <setjmp.h>
+jmp_buf* inf2_edge_test_label_jmp;  /* set: the region stops at 0x98B0 after the compare (its tail needs the runtime) */
+int inf2_edge_test_flip;            /* 1 + an LS offset: the live compare's copy gets that byte flipped after the native */
+#define EDGE_TEST_FLIP(c) do { if (inf2_edge_test_flip) (c)->ls[(uint32_t)(inf2_edge_test_flip - 1) & LSM] ^= 0x40u; } while (0)
+#else
+#define EDGE_TEST_FLIP(c) do { } while (0)
+#endif
+static const char* const k_kname[3] = { "dec 0x4448", "enc 0x99E8", "idx 0xC7B8" };
+
+static __attribute__((cold, noinline)) void edge_report(int k, const EdgeCmp* c, const uint8_t* ls,
+                                                        const u128* gpr, uint32_t pc, const char* what)
+{
+    const unsigned n = __atomic_fetch_add(&s_shown, 1, __ATOMIC_RELAXED);
+    if (n < s_show) {
+        uint32_t first = SPU_LS_SIZE, last = 0, nq = 0;
+        for (uint32_t q = 0; q < SPU_LS_SIZE; q += 16)
+            if (memcmp(c->ls + q, ls + q, 16)) { if (first == SPU_LS_SIZE) first = q; last = q; nq++; }
+        fprintf(stderr, "[edge native] %s differs (%s): LS %u quads 0x%05X..0x%05X, pc native 0x%05X region 0x%05X, "
+                "r3=%08X r4=%08X r5=%08X r1=%08X\n", k_kname[k], what, nq, first, last, c->pc, pc,
+                c->gpr_in[3]._u32[0], c->gpr_in[4]._u32[0], c->gpr_in[5]._u32[0], c->gpr_in[1]._u32[0]);
+        if (nq) {
+            fprintf(stderr, "[edge native]   region:");
+            for (int i = 0; i < 16; i++) fprintf(stderr, " %02X", ls[first + i]);
+            fprintf(stderr, "\n[edge native]   native:");
+            for (int i = 0; i < 16; i++) fprintf(stderr, " %02X", c->ls[first + i]);
+            fputc('\n', stderr);
+        }
+        static const int strict[] = { 0, 1, 3 };
+        for (int i = 0; i < 3 + 48; i++) {
+            const int r = i < 3 ? strict[i] : 80 + (i - 3);
+            if (memcmp(&c->gpr[r], &gpr[r], 16))
+                fprintf(stderr, "[edge native]   r%d native %08X %08X %08X %08X region %08X %08X %08X %08X\n", r,
+                        c->gpr[r]._u32[0], c->gpr[r]._u32[1], c->gpr[r]._u32[2], c->gpr[r]._u32[3],
+                        gpr[r]._u32[0], gpr[r]._u32[1], gpr[r]._u32[2], gpr[r]._u32[3]);
+        }
+    }
+    (void)what;
+}
+
+/* the entry state (128 registers, then LS) of a differing call, before the native ran: c->ls is no longer it,
+ * so the caller keeps the entry LS in `entry` (the region's input) */
+static __attribute__((cold, noinline)) void edge_dump(int k, const EdgeCmp* c, const uint8_t* entry_ls)
+{
+    if (!s_dump) return;
+    const unsigned n = __atomic_fetch_add(&s_dumped, 1, __ATOMIC_RELAXED);
+    if (n >= 8) return;
+    char path[512];
+    snprintf(path, sizeof path, "%s/edge_%s_%u.bin", s_dump, k == 0 ? "dec" : k == 1 ? "enc" : "idx", n);
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(c->gpr_in, 16, 128, f);
+    fwrite(entry_ls, 1, SPU_LS_SIZE, f);
+    fclose(f);
+    fprintf(stderr, "[edge native] entry state written to %s\n", path);
+}
+
+static void edge_count(int k, int bad, int vol, uint32_t csr)
+{
+    const unsigned long long n = __atomic_add_fetch(&s_cmp[k], 1, __ATOMIC_RELAXED);
+    if (bad) __atomic_add_fetch(&s_bad[k], 1, __ATOMIC_RELAXED);
+    else if (vol) __atomic_add_fetch(&s_vol[k], 1, __ATOMIC_RELAXED);
+    if (n % s_every == 0) {
+        spr_csr(csr);
+        edge_nat_totals();
+        spr_csr(SPR_CSR_RZ);
+    }
+}
+
+/* whole function: native on the copies, then the region on the real state; compare */
+static uint32_t edge_check_whole(int k, spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    EdgeCmp* c = edge_cmp_buf();
+    if (!c) return lifted(ctx, ls, csr);
+    memcpy(c->ls, ls, SPU_LS_SIZE);
+    memcpy(c->gpr, ctx->gpr, sizeof c->gpr);
+    memcpy(c->gpr_in, ctx->gpr, sizeof c->gpr_in);
+    c->took = k == 0 ? edge_dec(c->gpr, c->ls, csr) : edge_idx(c->gpr, c->ls);
+    if (!c->took) {
+        return lifted(ctx, ls, csr);
+    }
+    c->pc = c->gpr[0]._u32[0] & 0x3FFFCu;
+    EDGE_TEST_FLIP(c);
+    edge_keep_entry(ls);
+    const uint32_t pc = lifted(ctx, ls, csr);
+    int bad = (pc & 0x3FFFCu) != c->pc || memcmp(c->ls, ls, SPU_LS_SIZE) != 0;
+    static const int strict[] = { 0, 1, 3 };
+    for (int i = 0; i < 3 && !bad; i++) bad = memcmp(&c->gpr[strict[i]], &ctx->gpr[strict[i]], 16) != 0;
+    if (!bad) bad = memcmp(&c->gpr[80], &ctx->gpr[80], 48 * 16) != 0;
+    int vol = 0;
+    if (!bad) vol = memcmp(&c->gpr[2], &ctx->gpr[2], 16) || memcmp(&c->gpr[4], &ctx->gpr[4], 76 * 16);
+    if (SPR_UNLIKELY(bad)) {
+        spr_csr(csr);
+        edge_report(k, c, ls, ctx->gpr, pc, "whole call");
+        if (s_dump && t_entry) edge_dump(k, c, t_entry);
+        spr_csr(SPR_CSR_RZ);
+    }
+    edge_count(k, bad, vol, csr);
+    return pc;
+}
+
+uint32_t inf2_spu_native_edge_04448(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    edge_nat_ensure_init();
+    if (!s_en_dec) return lifted(ctx, ls, csr);
+    if (SPR_UNLIKELY(s_mode == 2)) return edge_check_whole(0, ctx, ls, csr, lifted);
+    if (!edge_ab()) return lifted(ctx, ls, csr);
+    if (edge_dec(ctx->gpr, ls, csr)) {
+        if (s_stats) __atomic_fetch_add(&s_calls[0], 1, __ATOMIC_RELAXED);
+        ctx->pc = ctx->gpr[0]._u32[0] & 0x3FFFCu;
+        return (uint32_t)ctx->pc;
+    }
+    return lifted(ctx, ls, csr);
+}
+
+uint32_t inf2_spu_native_edge_0c7b8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    edge_nat_ensure_init();
+    if (!s_en_idx) return lifted(ctx, ls, csr);
+    if (SPR_UNLIKELY(s_mode == 2)) return edge_check_whole(2, ctx, ls, csr, lifted);
+    if (!edge_ab()) return lifted(ctx, ls, csr);
+    if (edge_idx(ctx->gpr, ls)) {
+        if (s_stats) __atomic_fetch_add(&s_calls[2], 1, __ATOMIC_RELAXED);
+        ctx->pc = ctx->gpr[0]._u32[0] & 0x3FFFCu;
+        return (uint32_t)ctx->pc;
+    }
+    return lifted(ctx, ls, csr);
+}
+
+/* 0x99E8 is the part of the function at 0x9780 before 0x98B0: the native does it, the region goes on at 0x98B0
+ * (lifted(..., 1)). The native writes no register: what 0x98B0.. reads of the chunk's registers comes from the
+ * context as it was, as after a drain there (apply_spu_regions.py RESUME); 0x98B0.. hands r7-r79 to 0x83C8,
+ * whose region loads only r0, r3 and r4. */
+uint32_t inf2_spu_native_edge_099e8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_resume_fn lifted)
+{
+    edge_nat_ensure_init();
+    if (!s_en_enc) return lifted(ctx, ls, csr, 0);
+    if (SPR_UNLIKELY(s_mode == 2)) {
+        EdgeCmp* c = edge_cmp_buf();
+        if (!c) return lifted(ctx, ls, csr, 0);
+        memcpy(c->ls, ls, SPU_LS_SIZE);
+        memcpy(c->gpr, ctx->gpr, sizeof c->gpr);
+        memcpy(c->gpr_in, ctx->gpr, sizeof c->gpr_in);
+        c->took = edge_enc(c->gpr, c->ls, csr);
+        if (!c->took) {
+            return lifted(ctx, ls, csr, 0);
+        }
+        c->pc = 0x098B0u;
+        EDGE_TEST_FLIP(c);
+        edge_keep_entry(ls);
+        c->armed = 1;
+        const uint32_t r = lifted(ctx, ls, csr, 2);   /* the region compares at 0x98B0 */
+        if (c->armed) {                                /* it never got there: count as a difference */
+            c->armed = 0;
+            spr_csr(csr);
+            edge_report(1, c, ls, ctx->gpr, r, "region did not reach 0x98B0");
+            spr_csr(SPR_CSR_RZ);
+            edge_count(1, 1, 0, csr);
+        }
+        return r;
+    }
+    if (!edge_ab()) return lifted(ctx, ls, csr, 0);
+    if (edge_enc(ctx->gpr, ls, csr)) {
+        if (s_stats) __atomic_fetch_add(&s_calls[1], 1, __ATOMIC_RELAXED);
+        return lifted(ctx, ls, csr, 1);
+    }
+    return lifted(ctx, ls, csr, 0);
+}
+
+/* the region reached the label of a RESUME entry in mode 2 (region code: FPCR is the regions') */
+void inf2_spu_native_resume_check(spu_context* ctx, uint8_t* ls, uint32_t entry)
+{
+    EdgeCmp* c = t_cmp;
+    if (entry != 0x099E8u || !c || !c->armed) return;
+    c->armed = 0;
+    const int bad = memcmp(c->ls, ls, SPU_LS_SIZE) != 0;
+    if (SPR_UNLIKELY(bad)) {
+        edge_report(1, c, ls, c->gpr, 0x098B0u, "LS at 0x98B0");
+        if (s_dump && t_entry) edge_dump(1, c, t_entry);
+    }
+    edge_count(1, bad, 0, SPR_CSR_RZ);
+#ifdef INF2_EDGE_HOST_TEST
+    if (inf2_edge_test_label_jmp) longjmp(*inf2_edge_test_label_jmp, 1);
+#endif
+}
+
+#ifdef INF2_EDGE_HOST_TEST
+/* tests/edge_native: the kernels alone, the mode, the counters (inf2_edge_test_flip: a fault for the compare) */
+void inf2_edge_test_set_mode(int m)
+{
+    edge_nat_ensure_init();
+    s_mode = m;
+    s_en_dec = s_en_enc = s_en_idx = m != 0;
+    s_stats = m == 2;
+}
+int inf2_edge_test_dec(u128* g, uint8_t* ls, uint32_t csr) { edge_nat_ensure_init(); return edge_dec(g, ls, csr); }
+int inf2_edge_test_enc(u128* g, uint8_t* ls, uint32_t csr) { edge_nat_ensure_init(); return edge_enc(g, ls, csr); }
+int inf2_edge_test_idx(u128* g, uint8_t* ls) { edge_nat_ensure_init(); return edge_idx(g, ls); }
+void inf2_edge_test_counts(unsigned long long* cmp, unsigned long long* bad, unsigned long long* vol, unsigned long long* fb)
+{
+    for (int i = 0; i < 3; i++) { cmp[i] = s_cmp[i]; bad[i] = s_bad[i]; vol[i] = s_vol[i]; fb[i] = s_fb[i]; }
+}
+#endif
+
+#else   /* no NEON regions: the regions' own code */
+uint32_t inf2_spu_native_edge_04448(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    return lifted(ctx, ls, csr);
+}
+uint32_t inf2_spu_native_edge_099e8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_resume_fn lifted)
+{
+    return lifted(ctx, ls, csr, 0);
+}
+uint32_t inf2_spu_native_edge_0c7b8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    return lifted(ctx, ls, csr);
+}
+void inf2_spu_native_resume_check(spu_context* ctx, uint8_t* ls, uint32_t entry)
+{
+    (void)ctx; (void)ls; (void)entry;
+}
 #endif /* SPU_REGIONS_OK && __aarch64__ */

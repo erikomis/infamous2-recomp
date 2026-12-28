@@ -58,6 +58,11 @@ Diffs originais em `infamous2-lle/patches/upstream-prs/`.
   o percorredor da árvore de culling do job de visibilidade em C nativo (`infamous2-lle/spu_native_j210.c`, a
   partir de `natives/spu/job210_native.c`; o aviso MIT dele está no arquivo). Nosso: o caminho de float em código
   de região, os tipos de registro 10/13/14, o endurecimento, a checagem ao vivo e `infamous2-lle/tests/j210`.
+- [ThiagoFraga761/infamous2-pc](https://github.com/ThiagoFraga761/infamous2-pc) (MIT): a descompressão de
+  vértices (0x4448), a compressão no formato de saída 1 (0x99E8) e a descompressão de índices (0xC7B8) do job de
+  geometria Edge em AArch64 NEON (`infamous2-lle/spu_native_edge.c`, adaptado de `work/port/edge_kernels_native.c`).
+  Nosso: o port para NEON, o endurecimento dos limites, a comparação ao vivo (`PS3_SPU_NATIVE_EDGE=2`) e
+  `infamous2-lle/tests/edge_native`.
 
 ## Ferramentas
 

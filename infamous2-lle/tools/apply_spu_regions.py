@@ -76,9 +76,59 @@ NATIVE = {
             0x099E8: "inf2_spu_native_edge_099e8",
             0x0C7B8: "inf2_spu_native_edge_0c7b8",
         },
+        # 0x99E8 is a chunk of the function at 0x9780 that goes on at 0x98B0 (see RESUME below)
+        "resume": {0x099E8: 0x098B0},
     },
 }
 NATIVE_BASE = 0x4000            # lift_jobmods.BASE
+
+
+# RESUME ("resume": {entry: label} in a NATIVE spec): the host function does only the part of the region from its
+# entry to the label, and the region goes on from the label. The region's body gets a fourth argument `mode`:
+#   0  the region as it is (the host function declined);
+#   1  start at the label: the host function did the part before it. Every local of the region the prologue does
+#      not load gets its register from the context, which is what the lifted code at the label would read after a
+#      drain there (the host function leaves the registers it does not model as they were);
+#   2  the region as it is, and at the label inf2_spu_native_resume_check(ctx, ls, entry) first (the live compare
+#      of PS3_SPU_NATIVE_EDGE=2: the host function ran on a copy, the region's part is compared there).
+# The host function gets the body as `uint32_t (*lifted)(spu_context*, uint8_t*, uint32_t, int mode)`.
+def _resume_body(fn, body, entry, label):
+    """The region body of `fn` with RESUME's mode argument (see above)."""
+    args = "(spu_context* ctx, uint8_t* ls, uint32_t csr)"
+    m = re.search(r"\{\n((?:    V [^\n]*;\n)*)((?:    uint32_t s[^\n]*;\n)?)((?:    [rs]\d+ = [^\n]*;\n)*)"
+                  r"    \(void\)csr; \(void\)ls;\n", body)
+    if not m:
+        raise SystemExit(f"{fn}: RESUME: prologue not recognised")
+    decl = re.findall(r"\br(\d+)\b", m.group(1))
+    sdecl = re.findall(r"\bs(\d+)\b", m.group(2))
+    loaded = set(re.findall(r"^    r(\d+) = ", m.group(3), re.M))
+    sloaded = set(re.findall(r"^    s(\d+) = ", m.group(3), re.M))
+    lab = f"L_{label:05X}: SPR_BLOCK(0x{label:05X});\n  {{\n"
+    if body.count(lab) != 1:
+        raise SystemExit(f"{fn}: RESUME: no single label 0x{label:X}")
+    skip = ("    if (mode == 1) {   /* apply_spu_regions.py (RESUME): the host function did the part before "
+            f"0x{label:05X} */\n"
+            + "".join(f"        r{r} = spr_v(ctx->gpr[{r}]);\n" for r in decl if r not in loaded)
+            + "".join(f"        s{r} = ctx->gpr[{r}]._u32[0];\n" for r in sdecl if r not in sloaded)
+            + f"        goto L_{label:05X};\n    }}\n")
+    head = f"static uint32_t {fn}{args}\n{{"
+    body = body.replace(head, f"static uint32_t {fn}_lifted(spu_context* ctx, uint8_t* ls, uint32_t csr, int mode)\n{{", 1)
+    body = body.replace("    (void)csr; (void)ls;\n", "    (void)csr; (void)ls;\n" + skip, 1)
+    body = body.replace(lab, lab + f"    if (SPR_UNLIKELY(mode == 2)) inf2_spu_native_resume_check(ctx, ls, 0x{entry:05X}u);\n", 1)
+    return body
+
+
+def _unwrap(src, fn, sym):
+    """Take an earlier plain NATIVE wrapper of fn out again (the function became a RESUME entry)."""
+    args = "(spu_context* ctx, uint8_t* ls, uint32_t csr)"
+    wrap = (f"/* apply_spu_regions.py (NATIVE): host code for this function; the region below is its fallback */\n"
+            f"uint32_t {sym}(spu_context* ctx, uint8_t* ls, uint32_t csr, uint32_t (*lifted)(spu_context*, uint8_t*, uint32_t));\n"
+            f"static uint32_t {fn}_lifted{args};\n"
+            f"static uint32_t {fn}{args}\n{{\n    return {sym}(ctx, ls, csr, {fn}_lifted);\n}}\n"
+            f"static uint32_t {fn}_lifted{args}\n{{")
+    if src.count(wrap) != 1:
+        raise SystemExit(f"{fn}: an earlier NATIVE wrapper that is not the expected text")
+    return src.replace(wrap, f"static uint32_t {fn}{args}\n{{")
 
 
 def native(regc, name, raw):
@@ -92,9 +142,32 @@ def native(regc, name, raw):
             return 0
     src = regc.read_text()
     n = 0
+    resume = spec.get("resume", {})
     for addr, sym in sorted(spec["funcs"].items()):
         fn = f"{name}_region_{addr:05X}"
         args = "(spu_context* ctx, uint8_t* ls, uint32_t csr)"
+        if addr in resume:
+            margs = "(spu_context* ctx, uint8_t* ls, uint32_t csr, int mode)"
+            if f"static uint32_t {fn}_lifted{margs}\n{{" in src:
+                n += 1
+                continue
+            if f"static uint32_t {fn}_lifted{args}\n{{" in src:
+                src = _unwrap(src, fn, sym)
+            head = f"static uint32_t {fn}{args}\n{{"
+            if src.count(head) != 1:
+                raise SystemExit(f"{name}: no single region for 0x{addr:X} to put {sym} in front of")
+            i = src.find(head)
+            e = src.index("\n}\n", i) + 3
+            wrap = (f"/* apply_spu_regions.py (NATIVE, RESUME at 0x{resume[addr]:05X}): host code for the part of this "
+                    f"function before the label; the region below is its fallback and goes on from the label */\n"
+                    f"uint32_t {sym}(spu_context* ctx, uint8_t* ls, uint32_t csr, "
+                    f"uint32_t (*lifted)(spu_context*, uint8_t*, uint32_t, int));\n"
+                    f"void inf2_spu_native_resume_check(spu_context* ctx, uint8_t* ls, uint32_t entry);\n"
+                    f"static uint32_t {fn}_lifted{margs};\n"
+                    f"static uint32_t {fn}{args}\n{{\n    return {sym}(ctx, ls, csr, {fn}_lifted);\n}}\n")
+            src = src[:i] + wrap + _resume_body(fn, src[i:e], addr, resume[addr]) + src[e:]
+            n += 1
+            continue
         if f"static uint32_t {fn}_lifted{args}\n{{" in src:
             n += 1
             continue

@@ -58,6 +58,10 @@ Original diffs in `infamous2-lle/patches/upstream-prs/`.
   the visibility job's culling-tree walker as host C (`infamous2-lle/spu_native_j210.c`, from
   `natives/spu/job210_native.c`; his MIT notice is in the file). Ours: the region-code float path, record
   types 10/13/14, the hardening, the live check and `infamous2-lle/tests/j210`.
+- [ThiagoFraga761/infamous2-pc](https://github.com/ThiagoFraga761/infamous2-pc) (MIT): the Edge geometry
+  job's vertex decompression (0x4448), output-format-1 compression (0x99E8) and index decompression (0xC7B8)
+  in AArch64 NEON (`infamous2-lle/spu_native_edge.c`, adapted from `work/port/edge_kernels_native.c`). Ours:
+  the NEON port, the bounds hardening, the live compare (`PS3_SPU_NATIVE_EDGE=2`) and `infamous2-lle/tests/edge_native`.
 
 ## Tools
 
