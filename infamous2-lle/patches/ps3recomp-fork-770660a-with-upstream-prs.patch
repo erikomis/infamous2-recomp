@@ -33,7 +33,7 @@ index c0d29bfd..9b098897 100644
            # 32 dwords and the registers after it are not constants.
            clang -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_transform_constants libs/video/tests/test_rsx_transform_constants.c libs/video/rsx_commands.c
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index cb1ab95a..ee2613f5 100644
+index cb1ab95a..e917317a 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -47,11 +47,11 @@ list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/")
@@ -182,7 +182,7 @@ index cb1ab95a..ee2613f5 100644
          message(STATUS "  Vulkan:       guest programs available (glslang ${glslang_VERSION}); "
                         "opt in with PS3RECOMP_VK_GUEST_PROGRAMS=1")
      else()
-@@ -305,7 +379,10 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+@@ -305,7 +379,13 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
          # tree's caches carry CMAKE_C_FLAGS_RELEASE="" and CMAKE_CXX_FLAGS_RELEASE="",
          # and clang-cl with no /O flag compiles at /Od -- a "Release" runtime
          # was unoptimised without a word. Duplicating a default -O2 is harmless.
@@ -190,11 +190,14 @@ index cb1ab95a..ee2613f5 100644
 +        # Every configuration but Debug, including none: a port configured
 +        # without CMAKE_BUILD_TYPE compiled the whole runtime at -O0 (the
 +        # Resistance port found it).
-+        $<$<NOT:$<CONFIG:Debug>>:-O2>
++        $<$<NOT:$<CONFIG:Debug>>:-O3>
++        $<$<NOT:$<CONFIG:Debug>>:-fomit-frame-pointer>
++        $<$<NOT:$<CONFIG:Debug>>:-fno-math-errno>
++        $<$<NOT:$<CONFIG:Debug>>:-fno-trapping-math>
      )
      # SSE4.1 (any x86-64 since ~2008): pshufb/blendv for spu_shufb, the
      # hottest SPU op in lifted audio code. Probed rather than assumed: recent
-@@ -368,6 +445,10 @@ if(PS3RECOMP_BUILD_TESTS)
+@@ -368,6 +448,10 @@ if(PS3RECOMP_BUILD_TESTS)
      # them and the shape of ucontext_t on _XOPEN_SOURCE, so whether that path
      # works on arm64 is a question to answer rather than assume.
      add_subdirectory(tests/fiber_switch)
@@ -205,7 +208,7 @@ index cb1ab95a..ee2613f5 100644
  endif()
  
  # ---------------------------------------------------------------------------
-@@ -378,7 +459,7 @@ endif()
+@@ -378,7 +462,7 @@ endif()
  # run. Builds on any POSIX host: it picks Metal on Apple and the null backend's
  # headless software path everywhere else, so Linux -- which has no real backend
  # yet -- can still run the whole guest command stream end to end in CI.
@@ -214,7 +217,7 @@ index cb1ab95a..ee2613f5 100644
      add_executable(ps3recomp_host
          runtime/host/host_posix.c
          runtime/host/host_stubs.c
-@@ -432,7 +513,7 @@ endif()
+@@ -432,7 +516,7 @@ endif()
  #
  # The HLE NID table is generated exactly as a port generates it, so the smoke
  # title's firmware imports resolve through the same bridge a game's do.

@@ -79,6 +79,12 @@ NATIVE = {
         # 0x99E8 is a chunk of the function at 0x9780 that goes on at 0x98B0 (see RESUME below)
         "resume": {0x099E8: 0x098B0},
     },
+    # Immediate-mode BSP polygon clipper (Render4, 0x68D8) in native AArch64 NEON (spu_native_j220.c)
+    "jobmod_9cb47b0cc0eb_e60c0": {
+        "code": ((0x4A88, 0x4C00, "80825077f271c4d46215440d27222e8af7e418e8"),
+                 (0x5A98, 0x6B00, "21f98c87393dfe242d86cbc9560895bb8ed3cfb0")),
+        "funcs": {0x068D8: "inf2_spu_native_j220_068d8"},
+    },
 }
 NATIVE_BASE = 0x4000            # lift_jobmods.BASE
 
