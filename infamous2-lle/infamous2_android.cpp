@@ -1169,6 +1169,15 @@ void infamous2_android_setup(int* argc, char*** argv)
     set_default("INFAMOUS2_ADPF_ACTUAL", "cpu");
     set_default("INFAMOUS2_ADRENO_TURBO", "0");
     set_default("INFAMOUS2_TIMERSLACK_NS", "50000");
+    /*  - The main thread's two busy-waits on SPU jobs (func_0032E030's scan,
+     *    func_0029A8EC's task loop; android/liftopt.sh puts job_spin_wait.c's
+     *    calls in them) nap 50 us per pass that completed nothing, after 50 us
+     *    of spinning: no guest result changes, only when a pass runs. They spun
+     *    ~7.8 ms a frame on the cores the SPU workers need. Walking, in-run
+     *    A/B +7.4% fps and -6% of a core; ABBA with the defaults above 22.10/
+     *    22.17 vs 21.58/21.39 fps, process CPU 488/511% vs 525/539%, clean
+     *    video (2026-12-27). INFAMOUS2_JOB_NAP_US=0 in env.txt = off. */
+    set_default("INFAMOUS2_JOB_NAP_US", "50");
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");

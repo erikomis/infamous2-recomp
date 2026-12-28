@@ -19,6 +19,9 @@
 #                     visibility for the accessor globals; -DPPU_DSO_LOCAL)
 #   gen_spuopt.py     rc, ls, fc on the lifted SPU sources: registers and the
 #                     local-store pointer in locals, no float re-canonicalise
+#   gen_spinwait.py   job_spin_wait.c's calls in the main thread's two busy-waits
+#                     on SPU jobs (they can nap: INFAMOUS2_JOB_NAP_US); last,
+#                     since it reads the other passes' output
 # revert is the exact inverse, in the opposite order; every tool checks its
 # own work, and `check` (an md5 over everything touched) is the same before
 # apply and after revert. .liftopt_applied in the port directory marks a tree
@@ -38,7 +41,7 @@ MARK=$R/.liftopt_applied
 [ -f "$R/recompiled/ppu_recomp.h" ] || { print -u2 "liftopt: no lift at $R/recompiled"; exit 2; }
 
 # the passes in apply order; reverted last to first
-steps=(tramp memfast musttail liftopt liftopt2 reglocals spuopt)
+steps=(tramp memfast musttail liftopt liftopt2 reglocals spuopt spinwait)
 run() {   # $1 pass, $2 apply|revert
   case $1 in
     tramp)     "$T/gen_tramp.sh" $2 "$R" ;;
@@ -49,6 +52,7 @@ run() {   # $1 pass, $2 apply|revert
     reglocals) "$T/gen_reglocals.sh" $2 "$R" none ;;
     spuopt)    if [ $2 = apply ]; then "$PY" -I "$T/gen_spuopt.py" apply "$R" --helpers "$TK/runtime/spu/spu_helpers.h"
                else "$PY" -I "$T/gen_spuopt.py" revert "$R"; fi ;;
+    spinwait)  "$PY" -I "$T/gen_spinwait.py" $2 "$R" ;;
   esac
 }
 

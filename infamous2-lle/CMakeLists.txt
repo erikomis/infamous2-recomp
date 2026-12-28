@@ -227,6 +227,7 @@ set(INFAMOUS2_PORT_SOURCES
     game_clock.c
     heartbeat.c
     guest_waits.cpp
+    job_spin_wait.c
     game_patches.cpp
     ssao_gpu.c
     ${LLE_SOURCES}

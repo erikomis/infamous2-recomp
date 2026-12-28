@@ -397,11 +397,19 @@ static DWORD WINAPI frame_clock(LPVOID)
              * on the flip count changing and leave the flag set, so the check
              * above re-showed the same frame on the next pass with no draws:
              * every frame was presented twice. Before the first flip present
-             * freely, so the window is not blank during boot. */
+             * anyway, so the window is not blank during boot -- at most every
+             * 33 ms: on every 1 ms pass it showed the same empty frame ~360
+             * times a second for the first seconds (Android pINT log), work
+             * for the GPU and this thread that nobody sees. */
             if (cellGcm_take_flip_pending())
                 present_guest_frame();
-            else if (cellGcm_flip_request_count() == 0)
-                rsx_backend_present();
+            else if (cellGcm_flip_request_count() == 0) {
+                static ULONGLONG last_boot_present = 0;
+                if (now - last_boot_present >= 33 || now < last_boot_present) {
+                    last_boot_present = now;
+                    rsx_backend_present();
+                }
+            }
         }
     }
     return 0;

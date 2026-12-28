@@ -48,6 +48,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <time.h>
 
 extern "C" {
@@ -115,6 +116,28 @@ void note(int which, uint64_t t0, bool timed_out)
     fprintf(stderr, "[guest-wait] %.1fs:%s\n", secs, line);
 }
 
+/* The in-run A/B. PS3_GUEST_WAIT_AB=<s>: the waits only in every other
+ * stretch of that many seconds, logging "[guest-wait] AB on|off cpu_ms= wall_ms="
+ * where one begins (its own period: PS3RECOMP_AB_PERIOD also flips
+ * SPU_CH_GENWAIT and other defaults, which muddled the 12-26 measurement).
+ * Without it, PS3RECOMP_AB_PERIOD as before. */
+double s_ab_s = -1.0;
+std::atomic<int> s_ab_last{-1};
+bool ab_on()
+{
+    if (s_ab_s < 0.0) { const char* e = getenv("PS3_GUEST_WAIT_AB"); s_ab_s = e && atof(e) > 0.0 ? atof(e) : 0.0; }
+    if (s_ab_s <= 0.0) return rsx_ab_on();
+    const uint64_t now = now_ns();
+    const int on = (((long long)((double)now * 1e-9 / s_ab_s)) & 1) == 0;
+    if (s_ab_last.exchange(on, std::memory_order_relaxed) != on) {
+        struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+        fprintf(stderr, "[guest-wait] AB %s cpu_ms=%lld wall_ms=%lld\n", on ? "on" : "off",
+                (long long)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000,
+                (long long)(now / 1000000ull));
+    }
+    return on;
+}
+
 /* The knob, live through PS3_TOGGLE_FILE. ps3_toggle_get compares names, so
  * it is looked up once every 256 calls of a thread, not on each. */
 int knob()
@@ -123,7 +146,7 @@ int knob()
     static thread_local unsigned n;
     if ((n++ & 255u) == 0 || cur.load(std::memory_order_relaxed) < 0)
         cur.store(ps3_toggle_get("PS3_GUEST_WAIT_EVENT", s_env), std::memory_order_relaxed);
-    return rsx_ab_on() ? cur.load(std::memory_order_relaxed) : 0;   /* PS3RECOMP_AB_PERIOD: off half polls as the guest wrote it */
+    return ab_on() ? cur.load(std::memory_order_relaxed) : 0;   /* off half polls as the guest wrote it */
 }
 
 /* SPU DMA PUTs count as writes for the line watch too. cellGcmInit installs
