@@ -377,12 +377,12 @@ if(PORT_ENABLE_SPU)
         # whose host code (spu_native_j204.c) is not region code: the hook switches the float mode around it.
         # spu_native_j210.c: the visibility job's culling-tree walker (jobmod_867e5d2348b3, 0x4358), region code
         # (from SamiEnazi/infamous2-port, MIT). PS3RECOMP_NATIVE_J210=0|1|2 (2: live check against the region).
-        target_sources(${PROJECT_NAME} PRIVATE spu_hle_cull.c spu_native_hook.c spu_native_j210.c)
-        set_source_files_properties(spu_hle_cull.c spu_native_hook.c spu_native_j210.c PROPERTIES
+        target_sources(${PROJECT_NAME} PRIVATE spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c)
+        set_source_files_properties(spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c PROPERTIES
             INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
             COMPILE_OPTIONS "-O2;-frounding-math;-ffp-contract=off")
         if(PORT_SPU_REGIONS AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$|^armv8")
-            set_property(SOURCE ${SPU_REGION_SOURCES} spu_hle_cull.c spu_native_hook.c spu_native_j210.c APPEND PROPERTY COMPILE_DEFINITIONS SPU_REGIONS_NEON)
+            set_property(SOURCE ${SPU_REGION_SOURCES} spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c APPEND PROPERTY COMPILE_DEFINITIONS SPU_REGIONS_NEON)
             # spu_native_j204.c + inf2_native_compat.h: the render-list builder as host C (from
             # new-marais-recomp-android, MIT). The exact float helpers in the default float mode: never
             # SPU_APPROX_FLOAT, no -frounding-math. PS3RECOMP_NATIVE_J204=0|1|2 (on by default on Android).

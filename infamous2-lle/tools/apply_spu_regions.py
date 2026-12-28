@@ -65,6 +65,18 @@ NATIVE = {
         "code": ((0x4000, 0x19B80, "3af9ed8fe0d4acff205fd65c400cb7ac2e820a3c"),),
         "funcs": {0x12C60: "inf2_spu_native_j204_12c60"},
     },
+    # Edge geometry vertex decompress (0x4448), output format 1 compress (0x99E8),
+    # and compressed index decompress (0xC7B8) in native AArch64 NEON (spu_native_edge.c)
+    "jobmod_d0d15ec83992_ea2a0": {
+        "code": ((0x4448, 0x4F00, "413377bb39d48d18a413df00214606d1f5810177"),
+                 (0x99E8, 0x9C00, "a5ec1c1bb9b92d2a3c98dbd629266c063de1e30c"),
+                 (0xC7B8, 0xCF00, "bd467c51032816735b3edf5311858bcf68149995")),
+        "funcs": {
+            0x04448: "inf2_spu_native_edge_04448",
+            0x099E8: "inf2_spu_native_edge_099e8",
+            0x0C7B8: "inf2_spu_native_edge_0c7b8",
+        },
+    },
 }
 NATIVE_BASE = 0x4000            # lift_jobmods.BASE
 

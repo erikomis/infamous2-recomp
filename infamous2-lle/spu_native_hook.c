@@ -13,9 +13,15 @@
 
 typedef uint32_t (*inf2_region_fn)(spu_context* ctx, uint8_t* ls, uint32_t csr);
 uint32_t inf2_spu_native_j204_12c60(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
+uint32_t inf2_spu_native_edge_04448(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
+uint32_t inf2_spu_native_edge_099e8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
+uint32_t inf2_spu_native_edge_0c7b8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
 
 #if SPU_REGIONS_OK && defined(__aarch64__)
 int inf2_spu_native_j204(spu_context* ctx);
+int inf2_spu_native_edge_dec(spu_context* ctx, uint8_t* ls, uint32_t csr);
+int inf2_spu_native_edge_enc(spu_context* ctx, uint8_t* ls, uint32_t csr);
+int inf2_spu_native_edge_idx(spu_context* ctx, uint8_t* ls);
 
 uint32_t inf2_spu_native_j204_12c60(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
 {
@@ -28,8 +34,47 @@ uint32_t inf2_spu_native_j204_12c60(spu_context* ctx, uint8_t* ls, uint32_t csr,
     }
     return lifted(ctx, ls, csr);
 }
+
+uint32_t inf2_spu_native_edge_04448(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    if (inf2_spu_native_edge_dec(ctx, ls, csr)) {
+        ctx->pc = ctx->gpr[0]._u32[0] & 0x3FFFCu;
+        return (uint32_t)ctx->pc;
+    }
+    return lifted(ctx, ls, csr);
+}
+
+uint32_t inf2_spu_native_edge_099e8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    if (inf2_spu_native_edge_enc(ctx, ls, csr)) {
+        ctx->pc = 0x098B0u;
+        return 0x098B0u;
+    }
+    return lifted(ctx, ls, csr);
+}
+
+uint32_t inf2_spu_native_edge_0c7b8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    if (inf2_spu_native_edge_idx(ctx, ls)) {
+        ctx->pc = ctx->gpr[0]._u32[0] & 0x3FFFCu;
+        return (uint32_t)ctx->pc;
+    }
+    return lifted(ctx, ls, csr);
+}
 #else
 uint32_t inf2_spu_native_j204_12c60(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    return lifted(ctx, ls, csr);
+}
+uint32_t inf2_spu_native_edge_04448(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    return lifted(ctx, ls, csr);
+}
+uint32_t inf2_spu_native_edge_099e8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    return lifted(ctx, ls, csr);
+}
+uint32_t inf2_spu_native_edge_0c7b8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
 {
     return lifted(ctx, ls, csr);
 }
