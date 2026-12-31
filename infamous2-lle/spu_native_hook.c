@@ -16,13 +16,12 @@ typedef uint32_t (*inf2_region_fn)(spu_context* ctx, uint8_t* ls, uint32_t csr);
 uint32_t inf2_spu_native_j204_12c60(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
 
 #if SPU_REGIONS_OK && defined(__aarch64__)
-int inf2_spu_native_j204(spu_context* ctx);
+int inf2_spu_native_j204(spu_context* ctx, uint32_t csr);
 
 uint32_t inf2_spu_native_j204_12c60(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
 {
-    spr_csr(csr);                                   /* the native runs as non-region code does */
-    const int done = inf2_spu_native_j204(ctx);
-    spr_csr(SPR_CSR_RZ);
+    /* spu_native_j204.c is compiled as region code under SPR_CSR_RZ (zero FPCR switches on the fast path). */
+    const int done = inf2_spu_native_j204(ctx, csr);
     if (done) {
         ctx->pc = ctx->gpr[0]._u32[0] & 0x3FFFCu;
         return (uint32_t)ctx->pc;

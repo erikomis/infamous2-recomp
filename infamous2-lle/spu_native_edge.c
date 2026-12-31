@@ -5,6 +5,9 @@
  *   0x04448  vertex decompression (u16 positions + 24-bit unit vectors)
  *   0x099E8  vertex compression, output format 1 (3x float + 2x X11Y11Z10)
  *   0x0C7B8  index decompression (bit-packed delta values + 2-bit tri codes)
+ *   0x0A3C8  culling vertex transform (4-wide MVP + perspective divide + clip mask)
+ *   0x0A798  triangle culling (vertex xform + frustum/backface/subpixel + compaction)
+ *   0x0D0A8  vertex skinning (1/4-bone matrix blend + pos/norm/tan/binorm + normalize)
  *
  * Algorithm & bit-exactness checks adapted for AArch64 NEON from
  * ThiagoFraga761/infamous2-pc (work/port/edge_kernels_native.c, MIT).
@@ -47,6 +50,10 @@ typedef uint32_t (*inf2_region_resume_fn)(spu_context* ctx, uint8_t* ls, uint32_
 uint32_t inf2_spu_native_edge_04448(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
 uint32_t inf2_spu_native_edge_099e8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_resume_fn lifted);
 uint32_t inf2_spu_native_edge_0c7b8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
+uint32_t inf2_spu_native_edge_0a3c8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
+uint32_t inf2_spu_native_edge_0a798(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
+uint32_t inf2_spu_native_edge_0d0a8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted);
+int infamous2_edge_skip_trim(spu_context* ctx);
 void inf2_spu_native_resume_check(spu_context* ctx, uint8_t* ls, uint32_t entry);
 
 #if SPU_REGIONS_OK && defined(__aarch64__)
@@ -75,10 +82,10 @@ static inline __attribute__((unused)) void edge_nat_unused(void)
 
 /* ------------------------------------------------------------------ mode / stats */
 static int s_mode;                                  /* 0 off, 1 on, 2 live compare */
-static int s_en_dec = 1, s_en_enc = 1, s_en_idx = 1, s_stats = 0;
-static unsigned long long s_calls[3], s_fb[3];
-/* live compare: calls compared, differing (LS, pc or r0/r1/r3/r80-r127), declined by the native, volatile-only */
-static unsigned long long s_cmp[3], s_bad[3], s_vol[3];
+static int s_en_dec = 1, s_en_enc = 1, s_en_idx = 1, s_en_xform = 1, s_en_skin = 1, s_en_cull = 1, s_stats = 0;
+static unsigned long long s_calls[6], s_fb[6];
+/* live compare: calls compared, differing (LS, pc or strict regs), declined by the native, volatile-only */
+static unsigned long long s_cmp[6], s_bad[6], s_vol[6];
 static unsigned s_show = 8, s_every = 20000;
 static const char* s_dump;
 
@@ -86,12 +93,18 @@ static void edge_nat_totals(void)
 {
     if (s_mode == 2)
         fprintf(stderr, "[edge native] compared dec %llu (%llu differ, %llu declined, %llu volatile-only) | "
-                "enc %llu (%llu differ, %llu declined) | idx %llu (%llu differ, %llu declined, %llu volatile-only)\n",
+                "enc %llu (%llu differ, %llu declined) | idx %llu (%llu differ, %llu declined, %llu volatile-only) | "
+                "xform %llu (%llu differ, %llu declined, %llu volatile-only) | "
+                "skin %llu (%llu differ, %llu declined, %llu volatile-only) | "
+                "cull %llu (%llu differ, %llu declined, %llu volatile-only)\n",
                 s_cmp[0], s_bad[0], s_fb[0], s_vol[0], s_cmp[1], s_bad[1], s_fb[1],
-                s_cmp[2], s_bad[2], s_fb[2], s_vol[2]);
+                s_cmp[2], s_bad[2], s_fb[2], s_vol[2], s_cmp[3], s_bad[3], s_fb[3], s_vol[3],
+                s_cmp[4], s_bad[4], s_fb[4], s_vol[4], s_cmp[5], s_bad[5], s_fb[5], s_vol[5]);
     else
-        fprintf(stderr, "[edge native] dec=%llu (fb=%llu) | enc=%llu (fb=%llu) | idx=%llu (fb=%llu)\n",
-                s_calls[0], s_fb[0], s_calls[1], s_fb[1], s_calls[2], s_fb[2]);
+        fprintf(stderr, "[edge native] dec=%llu (fb=%llu) | enc=%llu (fb=%llu) | idx=%llu (fb=%llu) | "
+                "xform=%llu (fb=%llu) | skin=%llu (fb=%llu) | cull=%llu (fb=%llu)\n",
+                s_calls[0], s_fb[0], s_calls[1], s_fb[1], s_calls[2], s_fb[2],
+                s_calls[3], s_fb[3], s_calls[4], s_fb[4], s_calls[5], s_fb[5]);
 }
 
 /* ------------------------------------------------------------------ exact helpers */
@@ -175,6 +188,31 @@ static const uint32_t k_rsq_lut[64] = {
     0x4180D7, 0x4180D7, 0x3E24CC, 0x3E24CC, 0x3AF4C3, 0x3AF4C3, 0x37E8BA, 0x37E8BA
 };
 static uint32_t k_rsq_a[64], k_rsq_s[64];
+static _Alignas(16) uint16_t k_frest_base16[32], k_frest_step16[32];
+
+/* fi(w, frest(w)) for 4 lanes at once, 100% pure NEON via vqtbl4q_u8 (zero GPR roundtrips),
+ * bit-exact with spu_helpers.h for 1 <= exp(w) <= 251 */
+static inline float32x4_t frest_fi4_neon(uint32x4_t w)
+{
+    const uint32x4_t sg   = vandq_u32(w, vdupq_n_u32(0x80000000u));
+    const uint32x4_t e    = vandq_u32(vshrq_n_u32(w, 23), vdupq_n_u32(0xFFu));
+    const uint32x4_t re   = vsubq_u32(vdupq_n_u32(253u), e);
+    const uint32x4_t idx2 = vshlq_n_u32(vandq_u32(vshrq_n_u32(w, 18), vdupq_n_u32(31u)), 1);
+    const uint32x4_t dup2 = vorrq_u32(idx2, vshlq_n_u32(idx2, 8));
+    static const uint8_t k_off[16] = { 0, 1, 0xFF, 0xFF, 0, 1, 0xFF, 0xFF, 0, 1, 0xFF, 0xFF, 0, 1, 0xFF, 0xFF };
+    const uint8x16_t shuf = vaddq_u8(vreinterpretq_u8_u32(dup2), vld1q_u8(k_off));
+    const uint32x4_t hi   = vshlq_n_u32(vreinterpretq_u32_u8(vqtbl4q_u8(vld1q_u8_x4((const uint8_t*)k_frest_base16), shuf)), 19);
+    const uint32x4_t st   = vreinterpretq_u32_u8(vqtbl4q_u8(vld1q_u8_x4((const uint8_t*)k_frest_step16), shuf));
+    const uint32x4_t y    = vandq_u32(w, vdupq_n_u32(0x7FFFFu));
+    const uint32x4_t p    = vmulq_u32(st, y);
+    const uint32x4_t d    = vsubq_u32(hi, p);
+    const uint32x4_t brw  = vcltq_u32(hi, p);
+    const uint32x4_t f8   = vandq_u32(vshrq_n_u32(d, 8), vdupq_n_u32(0x7FFFFFu));
+    const uint32x4_t f9   = vshrq_n_u32(d, 9);
+    const uint32x4_t frac = vbslq_u32(brw, f8, f9);
+    const uint32x4_t e2   = vaddq_u32(re, brw);
+    return vreinterpretq_f32_u32(vorrq_u32(sg, vorrq_u32(vshlq_n_u32(e2, 23), frac)));
+}
 
 /* fi(s, frsqest(s)) for 4 lanes at once, bit-exact with spu_helpers.h */
 static inline float32x4_t rsq4_neon(uint32x4_t s)
@@ -243,6 +281,10 @@ static __attribute__((cold, noinline)) void edge_nat_init(void)
         k_rsq_a[i] = (((k_rsq_lut[i] >> 10) & 0x1FFFu) | 0x2000u) << 11;
         k_rsq_s[i] = k_rsq_lut[i] & 0x3FFu;
     }
+    for (int i = 0; i < 32; i++) {
+        k_frest_base16[i] = (uint16_t)((spu_frest_fraction_lut[i] >> 10) & 0x1FFFu);
+        k_frest_step16[i] = (uint16_t)(spu_frest_fraction_lut[i] & 0x3FFu);
+    }
     int ok = 1;
     for (int s = 0; s < 12; s++) {
         const uint32_t* t = k_dec_tab + 4 * s;
@@ -301,7 +343,13 @@ static __attribute__((cold, noinline)) void edge_nat_init(void)
     if (ee && *ee) s_en_enc = atoi(ee) != 0;
     const char* ei = getenv("PS3_SPU_NATIVE_EDGE_IDX");
     if (ei && *ei) s_en_idx = atoi(ei) != 0;
-    if (!s_mode) s_en_dec = s_en_enc = s_en_idx = 0;
+    const char* ex = getenv("PS3_SPU_NATIVE_EDGE_XFORM");
+    if (ex && *ex) s_en_xform = atoi(ex) != 0;
+    const char* es = getenv("PS3_SPU_NATIVE_EDGE_SKIN");
+    if (es && *es) s_en_skin = atoi(es) != 0;
+    const char* ec = getenv("PS3_SPU_NATIVE_EDGE_CULL");
+    if (ec && *ec) s_en_cull = atoi(ec) != 0;
+    if (!s_mode) s_en_dec = s_en_enc = s_en_idx = s_en_xform = s_en_skin = s_en_cull = 0;
     const char* sh = getenv("PS3_SPU_NATIVE_EDGE_SHOW");
     if (sh && *sh) s_show = (unsigned)atoi(sh);
     const char* ev = getenv("PS3_SPU_NATIVE_EDGE_EVERY");
@@ -310,8 +358,9 @@ static __attribute__((cold, noinline)) void edge_nat_init(void)
     if (s_dump && !*s_dump) s_dump = NULL;
     if (s_mode == 2) s_stats = 1;
     if (s_stats) atexit(edge_nat_totals);
-    fprintf(stderr, "[edge native] Edge vertex decode/encode/index decode: %s (dec %d enc %d idx %d)\n",
-            s_mode == 2 ? "live compare" : s_mode ? "on" : "off (PS3_SPU_NATIVE_EDGE=0)", s_en_dec, s_en_enc, s_en_idx);
+    fprintf(stderr, "[edge native] Edge vertex decode/encode/index/xform/skin/cull: %s (dec %d enc %d idx %d xform %d skin %d cull %d)\n",
+            s_mode == 2 ? "live compare" : s_mode ? "on" : "off (PS3_SPU_NATIVE_EDGE=0)",
+            s_en_dec, s_en_enc, s_en_idx, s_en_xform, s_en_skin, s_en_cull);
 }
 
 static pthread_once_t s_once = PTHREAD_ONCE_INIT;
@@ -924,6 +973,1189 @@ static int edge_idx(u128* const gpr, uint8_t* ls)
     return 1;
 }
 
+/* ================================================================== 0x0A3C8: culling vertex transform */
+/* Fast range guard: if |M|, |vpScale|, |vpOffset| < 2^30 (0x4E800000), |X,Y,Z| < 2^30,
+ * and exp(w) in [96..160] (2^-31 <= |w| <= 2^33), then every intermediate is strictly < 2^125 < FLT_MAX:
+ * mathematically guaranteed zero overflow, zero exp-255, and 1 <= exp(w) <= 251. */
+#define XFORM_SAFE_LIM2 (0x4E800000u << 1)
+static inline int xform_q_unsafe(Q v)
+{
+    for (int i = 0; i < 4; i++)
+        if ((v._u32[i] << 1) >= XFORM_SAFE_LIM2) return 1;
+    return 0;
+}
+
+static inline int xform_q_exp255(Q v)
+{
+    for (int i = 0; i < 4; i++)
+        if ((v._u32[i] << 1) >= 0xFF000000u) return 1;
+    return 0;
+}
+
+static __attribute__((cold, noinline)) void xform_quad_exact(
+    uint32x4_t v0, uint32x4_t v1, uint32x4_t v2, uint32x4_t v3,
+    const Q M[4], Q vpMin, Q vpMax, Q vpScale, Q vpOffset,
+    uint8_t* dst, uint32_t csr)
+{
+    spr_csr(csr);
+    Q qv[4];
+    vst1q_u32(qv[0]._u32, v0); vst1q_u32(qv[1]._u32, v1);
+    vst1q_u32(qv[2]._u32, v2); vst1q_u32(qv[3]._u32, v3);
+    const Q X = V4(qv[0]._u32[0], qv[1]._u32[0], qv[2]._u32[0], qv[3]._u32[0]);
+    const Q Y = V4(qv[0]._u32[1], qv[1]._u32[1], qv[2]._u32[1], qv[3]._u32[1]);
+    const Q Z = V4(qv[0]._u32[2], qv[1]._u32[2], qv[2]._u32[2], qv[3]._u32[2]);
+
+    const Q cx = spu_fma(Z, splat4(M[0]._u32[2]), spu_fma(Y, splat4(M[0]._u32[1]), spu_fma(X, splat4(M[0]._u32[0]), splat4(M[0]._u32[3]))));
+    const Q cy = spu_fma(Z, splat4(M[1]._u32[2]), spu_fma(Y, splat4(M[1]._u32[1]), spu_fma(X, splat4(M[1]._u32[0]), splat4(M[1]._u32[3]))));
+    const Q cz = spu_fma(Z, splat4(M[2]._u32[2]), spu_fma(Y, splat4(M[2]._u32[1]), spu_fma(X, splat4(M[2]._u32[0]), splat4(M[2]._u32[3]))));
+    const Q w  = spu_fma(Z, splat4(M[3]._u32[2]), spu_fma(Y, splat4(M[3]._u32[1]), spu_fma(X, splat4(M[3]._u32[0]), splat4(M[3]._u32[3]))));
+
+    const Q est  = spu_frest(w);
+    const Q r10  = spu_fi(w, est);
+    const Q invW = spu_fma(spu_fnms(r10, w, splat4(F1)), r10, r10);
+    const Q sgnW = spu_and(w, splat4(0x80000000u));
+    const Q nx   = spu_xor(sgnW, spu_fm(cx, invW));
+    const Q ny   = spu_xor(sgnW, spu_fm(cy, invW));
+    const Q nz   = spu_xor(sgnW, spu_fm(cz, invW));
+    const Q sx   = spu_fma(nx, splat4(vpScale._u32[0]), splat4(vpOffset._u32[0]));
+    const Q sy   = spu_fma(ny, splat4(vpScale._u32[1]), splat4(vpOffset._u32[1]));
+    const Q sz   = spu_fma(nz, splat4(vpScale._u32[2]), splat4(vpOffset._u32[2]));
+
+    const Q c7 = spu_fcgt(sx, splat4(vpMax._u32[0]));
+    const Q c6 = spu_fcgt(splat4(vpMin._u32[0]), sx);
+    const Q c5 = spu_fcgt(sy, splat4(vpMax._u32[1]));
+    const Q c4 = spu_fcgt(splat4(vpMin._u32[1]), sy);
+    const Q c3 = spu_fcgt(sz, splat4(vpMax._u32[2]));
+    const Q c2 = spu_fcgt(splat4(vpMin._u32[2]), sz);
+    const Q c1 = spu_fcgt(w,  splat4(0u));
+
+    for (int k = 0; k < 4; k++) {
+        const uint32_t m =
+            (c7._u32[k] & 0x80u) | (c6._u32[k] & 0x40u) |
+            (c5._u32[k] & 0x20u) | (c4._u32[k] & 0x10u) |
+            (c3._u32[k] & 0x08u) | (c2._u32[k] & 0x04u) |
+            (c1._u32[k] & 0x02u);
+        const uint32_t out_arr[4] = { sx._u32[k], sy._u32[k], m, 0u };
+        vst1q_u8(dst + 16 * k, vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(out_arr))));
+    }
+    spr_csr(SPR_CSR_RZ);
+}
+
+/* Pure leaf NEON loop (0 calls, 0 stack spills): transforms quads until all done or
+ * a quad hits the rare range guard, returning the number of quads completed. */
+static __attribute__((noinline)) uint32_t xform_loop_fast(
+    const uint8_t* src, uint8_t* dst, uint32_t numQuads,
+    const Q M[4], const Q* vpMin, const Q* vpMax, const Q* vpScale, const Q* vpOffset)
+{
+    const float32x4_t m0  = vreinterpretq_f32_u32(vld1q_u32(M[0]._u32));
+    const float32x4_t m1  = vreinterpretq_f32_u32(vld1q_u32(M[1]._u32));
+    const float32x4_t m2  = vreinterpretq_f32_u32(vld1q_u32(M[2]._u32));
+    const float32x4_t m3  = vreinterpretq_f32_u32(vld1q_u32(M[3]._u32));
+    const float32x4_t vsc = vreinterpretq_f32_u32(vld1q_u32(vpScale->_u32));
+    const float32x4_t vof = vreinterpretq_f32_u32(vld1q_u32(vpOffset->_u32));
+    const float32x4_t vmn = vreinterpretq_f32_u32(vld1q_u32(vpMin->_u32));
+    const float32x4_t vmx = vreinterpretq_f32_u32(vld1q_u32(vpMax->_u32));
+    const float32x4_t one_f  = vdupq_n_f32(1.0f);
+    const float32x4_t zero_f = vdupq_n_f32(0.0f);
+    const uint32x4_t  zero_u = vdupq_n_u32(0u);
+
+    for (uint32_t q = 0; q < numQuads; q++, src += 64, dst += 64) {
+        const uint32x4_t v0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src +  0)));
+        const uint32x4_t v1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 16)));
+        const uint32x4_t v2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 32)));
+        const uint32x4_t v3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 48)));
+
+        const uint32x4_t t01_lo = vzip1q_u32(v0, v1);
+        const uint32x4_t t23_lo = vzip1q_u32(v2, v3);
+        const uint32x4_t t01_hi = vzip2q_u32(v0, v1);
+        const uint32x4_t t23_hi = vzip2q_u32(v2, v3);
+        const uint32x4_t Xu = vreinterpretq_u32_u64(vzip1q_u64(vreinterpretq_u64_u32(t01_lo), vreinterpretq_u64_u32(t23_lo)));
+        const uint32x4_t Yu = vreinterpretq_u32_u64(vzip2q_u64(vreinterpretq_u64_u32(t01_lo), vreinterpretq_u64_u32(t23_lo)));
+        const uint32x4_t Zu = vreinterpretq_u32_u64(vzip1q_u64(vreinterpretq_u64_u32(t01_hi), vreinterpretq_u64_u32(t23_hi)));
+        const float32x4_t X = vreinterpretq_f32_u32(Xu);
+        const float32x4_t Y = vreinterpretq_f32_u32(Yu);
+        const float32x4_t Z = vreinterpretq_f32_u32(Zu);
+
+        const float32x4_t w  = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vdupq_laneq_f32(m3, 3), X, m3, 0), Y, m3, 1), Z, m3, 2);
+        const uint32x4_t  wu = vreinterpretq_u32_f32(w);
+        const uint32x4_t  we = vandq_u32(vshrq_n_u32(wu, 23), vdupq_n_u32(0xFFu));
+        const uint32x4_t  in_max = vmaxq_u32(vmaxq_u32(vshlq_n_u32(Xu, 1), vshlq_n_u32(Yu, 1)), vshlq_n_u32(Zu, 1));
+        const uint32x4_t  bad_v  = vorrq_u32(vcgeq_u32(in_max, vdupq_n_u32(XFORM_SAFE_LIM2)),
+                                             vcgeq_u32(vsubq_u32(we, vdupq_n_u32(96u)), vdupq_n_u32(65u)));
+        if (SPR_UNLIKELY(vmaxvq_u32(bad_v) != 0u))
+            return q;
+
+        const float32x4_t cx = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vdupq_laneq_f32(m0, 3), X, m0, 0), Y, m0, 1), Z, m0, 2);
+        const float32x4_t cy = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vdupq_laneq_f32(m1, 3), X, m1, 0), Y, m1, 1), Z, m1, 2);
+        const float32x4_t cz = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vdupq_laneq_f32(m2, 3), X, m2, 0), Y, m2, 1), Z, m2, 2);
+
+        const float32x4_t r10  = frest_fi4_neon(wu);
+        const float32x4_t invW = vfmaq_f32(r10, vfmsq_f32(one_f, r10, w), r10);
+        const uint32x4_t  sgnW = vandq_u32(wu, vdupq_n_u32(0x80000000u));
+        const float32x4_t nx   = vreinterpretq_f32_u32(veorq_u32(sgnW, vreinterpretq_u32_f32(vmulq_f32(cx, invW))));
+        const float32x4_t ny   = vreinterpretq_f32_u32(veorq_u32(sgnW, vreinterpretq_u32_f32(vmulq_f32(cy, invW))));
+        const float32x4_t nz   = vreinterpretq_f32_u32(veorq_u32(sgnW, vreinterpretq_u32_f32(vmulq_f32(cz, invW))));
+
+        const float32x4_t sx   = vfmaq_laneq_f32(vdupq_laneq_f32(vof, 0), nx, vsc, 0);
+        const float32x4_t sy   = vfmaq_laneq_f32(vdupq_laneq_f32(vof, 1), ny, vsc, 1);
+        const float32x4_t sz   = vfmaq_laneq_f32(vdupq_laneq_f32(vof, 2), nz, vsc, 2);
+
+        const uint32x4_t sxr = vreinterpretq_u32_f32(sx);
+        const uint32x4_t syr = vreinterpretq_u32_f32(sy);
+        const uint32x4_t sxu = vbicq_u32(sxr, vceqzq_u32(vshlq_n_u32(sxr, 1)));
+        const uint32x4_t syu = vbicq_u32(syr, vceqzq_u32(vshlq_n_u32(syr, 1)));
+
+        /* Pack 7 clip bits (bits 7..1) with ZERO constant registers: cmp is -1/0, so (m+m)-cmp == (m<<1)|bit */
+        uint32x4_t m = vsubq_u32(zero_u, vcgtq_f32(sx, vdupq_laneq_f32(vmx, 0)));
+        m = vsubq_u32(vaddq_u32(m, m), vcgtq_f32(vdupq_laneq_f32(vmn, 0), sx));
+        m = vsubq_u32(vaddq_u32(m, m), vcgtq_f32(sy, vdupq_laneq_f32(vmx, 1)));
+        m = vsubq_u32(vaddq_u32(m, m), vcgtq_f32(vdupq_laneq_f32(vmn, 1), sy));
+        m = vsubq_u32(vaddq_u32(m, m), vcgtq_f32(sz, vdupq_laneq_f32(vmx, 2)));
+        m = vsubq_u32(vaddq_u32(m, m), vcgtq_f32(vdupq_laneq_f32(vmn, 2), sz));
+        m = vsubq_u32(vaddq_u32(m, m), vcgtq_f32(w,  zero_f));
+        m = vaddq_u32(m, m);
+
+        const uint32x4_t xy01 = vzip1q_u32(sxu, syu);
+        const uint32x4_t xy23 = vzip2q_u32(sxu, syu);
+        const uint32x4_t mz01 = vzip1q_u32(m, zero_u);
+        const uint32x4_t mz23 = vzip2q_u32(m, zero_u);
+        const uint64x2_t o0 = vzip1q_u64(vreinterpretq_u64_u32(xy01), vreinterpretq_u64_u32(mz01));
+        const uint64x2_t o1 = vzip2q_u64(vreinterpretq_u64_u32(xy01), vreinterpretq_u64_u32(mz01));
+        const uint64x2_t o2 = vzip1q_u64(vreinterpretq_u64_u32(xy23), vreinterpretq_u64_u32(mz23));
+        const uint64x2_t o3 = vzip2q_u64(vreinterpretq_u64_u32(xy23), vreinterpretq_u64_u32(mz23));
+        vst1q_u8(dst +  0, vrev32q_u8(vreinterpretq_u8_u64(o0)));
+        vst1q_u8(dst + 16, vrev32q_u8(vreinterpretq_u8_u64(o1)));
+        vst1q_u8(dst + 32, vrev32q_u8(vreinterpretq_u8_u64(o2)));
+        vst1q_u8(dst + 48, vrev32q_u8(vreinterpretq_u8_u64(o3)));
+    }
+    return numQuads;
+}
+
+static int edge_xform(u128* const gpr, uint8_t* ls, uint32_t csr)
+{
+    const uint32_t S = gpr[3]._u32[0], sp = gpr[1]._u32[0];
+    if ((sp & 15u) || sp < 0x400u || sp > SPU_LS_SIZE - 0x20u ||
+        (S & 15u) || S > SPU_LS_SIZE - 0x150u) {
+        if (s_stats) __atomic_fetch_add(&s_fb[3], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (!q_eq(lq(ls, 0xE770u), 0u, 0u, 0u, F1) ||
+        !q_eq(lq(ls, 0xE990u), 0x80808004u, 0x05060707u, 0x80808080u, 0x80808080u)) {
+        if (s_stats) __atomic_fetch_add(&s_fb[3], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    const uint32_t numVerts = ls_rd16(ls, S + 8u);
+    const uint32_t numQuads = (numVerts + 3u) >> 2;
+    if (!numQuads) {
+        if (s_stats) __atomic_fetch_add(&s_fb[3], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    const uint32_t posIdx = ls[S] & 15u;
+    const uint32_t inPtr  = word_at(ls, S + 0x5Cu);
+    const uint32_t outPtr = word_at(ls, S + 0x10u + 4u * posIdx);
+    const uint32_t bytes  = numQuads * 64u;
+    if ((inPtr & 15u) || (outPtr & 15u) ||
+        inPtr > SPU_LS_SIZE - bytes || outPtr > SPU_LS_SIZE - bytes) {
+        if (s_stats) __atomic_fetch_add(&s_fb[3], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    /* Disjointness: stack write [sp-0x30, sp] and outPtr write [outPtr, outPtr+bytes].
+     * In-place (outPtr == inPtr) is the common Edge case and is handled safely per quad. */
+    if (!idx_disjoint(sp - 0x30u, sp, S, S + 0x150u) ||
+        !idx_disjoint(sp - 0x30u, sp, inPtr, inPtr + bytes) ||
+        !idx_disjoint(sp - 0x30u, sp, outPtr, outPtr + bytes) ||
+        !idx_disjoint(sp - 0x30u, sp, 0x4000u, 0xF6B0u) ||
+        !idx_disjoint(outPtr, outPtr + bytes, S, S + 0x150u) ||
+        !idx_disjoint(outPtr, outPtr + bytes, 0x4000u, 0xF6B0u) ||
+        (outPtr != inPtr && !idx_disjoint(outPtr, outPtr + bytes, inPtr, inPtr + bytes))) {
+        if (s_stats) __atomic_fetch_add(&s_fb[3], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    /* Stack frame side effect matching 0x0A3C8 prologue */
+    sq(ls, sp - 0x10u, gpr[80]);
+    sq(ls, sp - 0x30u, gpr[1]);
+
+    /* Exact matrix multiply M = m_vp * m_ltw and viewport bounds (once per batch) */
+    const Q vp0 = lq(ls, S + 0xF0u),  vp1 = lq(ls, S + 0x100u);
+    const Q vp2 = lq(ls, S + 0x110u), vp3 = lq(ls, S + 0x120u);
+    const Q ltw0 = lq(ls, S + 0xB0u), ltw1 = lq(ls, S + 0xC0u), ltw2 = lq(ls, S + 0xD0u);
+    const Q row3 = V4(0u, 0u, 0u, F1);
+    const Q vp_rows[4] = { vp0, vp1, vp2, vp3 };
+    Q M[4];
+    for (int r = 0; r < 4; r++) {
+        Q t = spu_fm(splat4(vp_rows[r]._u32[0]), ltw0);
+        t = spu_fma(splat4(vp_rows[r]._u32[1]), ltw1, t);
+        t = spu_fma(splat4(vp_rows[r]._u32[2]), ltw2, t);
+        M[r] = spu_fma(splat4(vp_rows[r]._u32[3]), row3, t);
+    }
+    const Q r6 = lq(ls, S + 0xE0u);
+    const uint32_t scisLeft   = r6._u32[0] >> 16;
+    const uint32_t scisTop    = r6._u32[0] & 0xFFFFu;
+    const uint32_t scisRight  = (scisLeft + (r6._u32[1] >> 16)) & 0xFFFFu;
+    const uint32_t scisBottom = (scisTop  + (r6._u32[1] & 0xFFFFu)) & 0xFFFFu;
+    const Q r25 = spu_cuflt(V4(scisLeft, scisTop, scisRight, scisBottom), 155);
+    const Q zgt = spu_fcgt(splat4(r6._u32[2]), splat4(r6._u32[3]));
+    const uint32_t zmin = zgt._u32[0] ? r6._u32[3] : r6._u32[2];
+    const uint32_t zmax = zgt._u32[0] ? r6._u32[2] : r6._u32[3];
+    const Q vpMin    = V4(r25._u32[0], r25._u32[1], zmin, 0u);
+    const Q vpMax    = V4(r25._u32[2], r25._u32[3], zmax, 0u);
+    const Q vpScale  = lq(ls, S + 0x130u);
+    const Q vpOffset = lq(ls, S + 0x140u);
+
+    const int force_exact = xform_q_unsafe(M[0]) | xform_q_unsafe(M[1]) | xform_q_unsafe(M[2]) | xform_q_unsafe(M[3]) |
+                            xform_q_unsafe(vpScale) | xform_q_unsafe(vpOffset) |
+                            xform_q_exp255(vpMin) | xform_q_exp255(vpMax);
+
+    if (SPR_UNLIKELY(force_exact)) {
+        const uint8_t* src = ls + inPtr;
+        uint8_t*       dst = ls + outPtr;
+        for (uint32_t q = 0; q < numQuads; q++, src += 64, dst += 64) {
+            const uint32x4_t v0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src +  0)));
+            const uint32x4_t v1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 16)));
+            const uint32x4_t v2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 32)));
+            const uint32x4_t v3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 48)));
+            xform_quad_exact(v0, v1, v2, v3, M, vpMin, vpMax, vpScale, vpOffset, dst, csr);
+        }
+    } else {
+        uint32_t q = 0;
+        while (q < numQuads) {
+            q += xform_loop_fast(ls + inPtr + q * 64u, ls + outPtr + q * 64u,
+                                 numQuads - q, M, &vpMin, &vpMax, &vpScale, &vpOffset);
+            if (SPR_UNLIKELY(q < numQuads)) {
+                const uint8_t* src = ls + inPtr + q * 64u;
+                uint8_t*       dst = ls + outPtr + q * 64u;
+                const uint32x4_t v0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src +  0)));
+                const uint32x4_t v1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 16)));
+                const uint32x4_t v2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 32)));
+                const uint32x4_t v3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 48)));
+                xform_quad_exact(v0, v1, v2, v3, M, vpMin, vpMax, vpScale, vpOffset, dst, csr);
+                q++;
+            }
+        }
+    }
+
+    /* Live-out registers matching jobmod_d0d15ec83992_ea2a0_region_0A3C8_body */
+    gpr[75] = splat4(vpOffset._u32[0]);
+    gpr[76] = splat4(vpScale._u32[0]);
+    gpr[77] = V4(0x04050607u, 0x14151617u, 0x00010203u, 0x10111213u);
+    gpr[78] = splat4(F1);
+    gpr[79] = V4(0x08090A0Bu, 0x18191A1Bu, 0x08090A0Bu, 0x18191A1Bu);
+    return 1;
+}
+
+/* ================================================================== 0x0D0A8: vertex skinning */
+static inline float32x4_t skin_ld(const uint8_t* p)
+{
+    return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p)));
+}
+
+static inline void skin_st(uint8_t* p, float32x4_t v)
+{
+    vst1q_u8(p, vrev32q_u8(vreinterpretq_u8_f32(v)));
+}
+
+static inline float32x4_t skin_canon(float32x4_t f)
+{
+    const uint32x4_t u = vreinterpretq_u32_f32(f);
+    return vreinterpretq_f32_u32(vbicq_u32(u, vceqzq_u32(vshlq_n_u32(u, 1))));
+}
+
+/* {x, y, z, w} -> {y, z, x, w} */
+static inline float32x4_t skin_yzx(float32x4_t v)
+{
+    static const uint8_t k_yzx[16] = { 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15 };
+    return vreinterpretq_f32_u8(vqtbl1q_u8(vreinterpretq_u8_f32(v), vld1q_u8(k_yzx)));
+}
+
+/* {x, y, z, w} -> {z, x, y, w} */
+static inline float32x4_t skin_zxy(float32x4_t v)
+{
+    static const uint8_t k_zxy[16] = { 8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15 };
+    return vreinterpretq_f32_u8(vqtbl1q_u8(vreinterpretq_u8_f32(v), vld1q_u8(k_zxy)));
+}
+
+static inline int skin_vec_unsafe(float32x4_t v)
+{
+    return vmaxvq_u32(vshlq_n_u32(vreinterpretq_u32_f32(v), 1)) >= XFORM_SAFE_LIM2;
+}
+
+static inline Q skin_f_to_q(float32x4_t v) { Q q; vst1q_u32(q._u32, vreinterpretq_u32_f32(v)); return q; }
+static inline float32x4_t skin_q_to_f(Q q) { return vreinterpretq_f32_u32(vld1q_u32(q._u32)); }
+
+static inline Q skin_yzx_q(Q v) { return V4(v._u32[1], v._u32[2], v._u32[0], v._u32[3]); }
+static inline Q skin_zxy_q(Q v) { return V4(v._u32[2], v._u32[0], v._u32[1], v._u32[3]); }
+
+/* Convert bone matrices in-place to Edge diagonal-swizzled 3x4 format (48B/bone):
+ *   d0 = { m00, m11, m22, tx }
+ *   d1 = { m01, m12, m20, ty }
+ *   d2 = { m02, m10, m21, tz }
+ * Returns 1 if all matrix entries are within XFORM_SAFE_LIM2 (< 2^30), else 0. */
+static int skin_convert_and_check_mats(uint8_t* mbase, uint32_t matCount, uint32_t matFmt)
+{
+    uint32x4_t maxm = vdupq_n_u32(0u);
+    if (matFmt == 0u || matFmt == 1u) {
+        const uint32_t stride = (matFmt == 0u) ? 48u : 64u;
+        const uint8_t* src = mbase;
+        uint8_t*       dst = mbase;
+        for (uint32_t i = 0; i < matCount; i++, src += stride, dst += 48) {
+            const uint32x4_t r0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src +  0)));
+            const uint32x4_t r1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 16)));
+            const uint32x4_t r2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 32)));
+            maxm = vmaxq_u32(maxm, vmaxq_u32(vshlq_n_u32(r0, 1), vmaxq_u32(vshlq_n_u32(r1, 1), vshlq_n_u32(r2, 1))));
+            uint32_t a[4], b[4], c[4];
+            vst1q_u32(a, r0); vst1q_u32(b, r1); vst1q_u32(c, r2);
+            const uint32_t d0[4] = { a[0], b[1], c[2], a[3] };
+            const uint32_t d1[4] = { a[1], b[2], c[0], b[3] };
+            const uint32_t d2[4] = { a[2], b[0], c[1], c[3] };
+            vst1q_u8(dst +  0, vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(d0))));
+            vst1q_u8(dst + 16, vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(d1))));
+            vst1q_u8(dst + 32, vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(d2))));
+        }
+    } else if (matFmt == 2u) {
+        const uint8_t* src = mbase;
+        uint8_t*       dst = mbase;
+        for (uint32_t i = 0; i < matCount; i++, src += 64, dst += 48) {
+            const uint32x4_t c0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src +  0)));
+            const uint32x4_t c1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 16)));
+            const uint32x4_t c2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 32)));
+            const uint32x4_t c3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 48)));
+            maxm = vmaxq_u32(maxm, vmaxq_u32(vmaxq_u32(vshlq_n_u32(c0, 1), vshlq_n_u32(c1, 1)),
+                                             vmaxq_u32(vshlq_n_u32(c2, 1), vshlq_n_u32(c3, 1))));
+            uint32_t a[4], b[4], c[4], t[4];
+            vst1q_u32(a, c0); vst1q_u32(b, c1); vst1q_u32(c, c2); vst1q_u32(t, c3);
+            const uint32_t d0[4] = { a[0], b[1], c[2], t[0] };
+            const uint32_t d1[4] = { b[0], c[1], a[2], t[1] };
+            const uint32_t d2[4] = { c[0], a[1], b[2], t[2] };
+            vst1q_u8(dst +  0, vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(d0))));
+            vst1q_u8(dst + 16, vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(d1))));
+            vst1q_u8(dst + 32, vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(d2))));
+        }
+    } else {
+        const uint8_t* src = mbase;
+        for (uint32_t i = 0; i < matCount; i++, src += 48) {
+            const uint32x4_t d0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src +  0)));
+            const uint32x4_t d1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 16)));
+            const uint32x4_t d2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + 32)));
+            maxm = vmaxq_u32(maxm, vmaxq_u32(vshlq_n_u32(d0, 1), vmaxq_u32(vshlq_n_u32(d1, 1), vshlq_n_u32(d2, 1))));
+        }
+    }
+    return vmaxvq_u32(maxm) < XFORM_SAFE_LIM2;
+}
+
+static int skin_mats_safe_check(const uint8_t* mbase, uint32_t matCount, uint32_t matFmt)
+{
+    uint32x4_t maxm = vdupq_n_u32(0u);
+    const uint32_t stride = (matFmt == 1u || matFmt == 2u) ? 64u : 48u;
+    const int nq = (matFmt == 2u) ? 4 : 3;
+    for (uint32_t i = 0; i < matCount; i++, mbase += stride) {
+        for (int q = 0; q < nq; q++) {
+            const uint32x4_t v = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(mbase + 16 * q)));
+            maxm = vmaxq_u32(maxm, vshlq_n_u32(v, 1));
+        }
+    }
+    return vmaxvq_u32(maxm) < XFORM_SAFE_LIM2;
+}
+
+static __attribute__((cold, noinline)) void skin_pos_exact(
+    uint8_t* dstPos, float32x4_t pos, float32x4_t d0c, float32x4_t d1c, float32x4_t d2c, float32x4_t tr, uint32_t csr)
+{
+    spr_csr(csr);
+    const Q p = skin_f_to_q(pos);
+    const Q r = spu_fma(skin_zxy_q(p), skin_f_to_q(d2c),
+                        spu_fma(skin_yzx_q(p), skin_f_to_q(d1c),
+                                spu_fma(p, skin_f_to_q(d0c), skin_f_to_q(tr))));
+    skin_st(dstPos, skin_q_to_f(r));
+    spr_csr(SPR_CSR_RZ);
+}
+
+static __attribute__((cold, noinline)) void skin_vec_exact(
+    uint8_t* dstVec, float32x4_t vec, float32x4_t d0c, float32x4_t d1c, float32x4_t d2c, uint32_t csr)
+{
+    spr_csr(csr);
+    const Q v = skin_f_to_q(vec);
+    const Q r = spu_fma(skin_zxy_q(v), skin_f_to_q(d2c),
+                        spu_fma(skin_yzx_q(v), skin_f_to_q(d1c),
+                                spu_fm(v, skin_f_to_q(d0c))));
+    skin_st(dstVec, skin_q_to_f(r));
+    spr_csr(SPR_CSR_RZ);
+}
+
+static __attribute__((cold, noinline)) void skin_norm4_exact(uint8_t* p, uint32_t csr)
+{
+    spr_csr(csr);
+    Q v[4];
+    for (int k = 0; k < 4; k++) v[k] = lq(p, 16u * (uint32_t)k);
+    const Q X = V4(v[0]._u32[0], v[1]._u32[0], v[2]._u32[0], v[3]._u32[0]);
+    const Q Y = V4(v[0]._u32[1], v[1]._u32[1], v[2]._u32[1], v[3]._u32[1]);
+    const Q Z = V4(v[0]._u32[2], v[1]._u32[2], v[2]._u32[2], v[3]._u32[2]);
+    const Q lsq = spu_fma(Z, Z, spu_fma(Y, Y, spu_fm(X, X)));
+    const Q inv = spu_fi(lsq, spu_frsqest(lsq));
+    for (int k = 0; k < 4; k++) {
+        const Q s = V4(inv._u32[k], inv._u32[k], inv._u32[k], F1);
+        sq(p, 16u * (uint32_t)k, spu_fm(v[k], s));
+    }
+    spr_csr(SPR_CSR_RZ);
+}
+
+/* Normalize n8 = (numVerts + 7) & ~7 vectors in-place (exact match to 0x06E98) */
+static __attribute__((noinline)) void skin_normalize_stream(uint8_t* ptr, uint32_t numVerts, uint32_t csr)
+{
+    const uint32_t n8 = (numVerts + 7u) & ~7u;
+    for (uint32_t i = 0; i < n8; i += 4u, ptr += 64) {
+        const uint32x4_t v0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr +  0)));
+        const uint32x4_t v1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr + 16)));
+        const uint32x4_t v2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr + 32)));
+        const uint32x4_t v3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr + 48)));
+
+        const uint32x4_t t01_lo = vzip1q_u32(v0, v1);
+        const uint32x4_t t23_lo = vzip1q_u32(v2, v3);
+        const uint32x4_t t01_hi = vzip2q_u32(v0, v1);
+        const uint32x4_t t23_hi = vzip2q_u32(v2, v3);
+        const uint32x4_t Xu = vreinterpretq_u32_u64(vzip1q_u64(vreinterpretq_u64_u32(t01_lo), vreinterpretq_u64_u32(t23_lo)));
+        const uint32x4_t Yu = vreinterpretq_u32_u64(vzip2q_u64(vreinterpretq_u64_u32(t01_lo), vreinterpretq_u64_u32(t23_lo)));
+        const uint32x4_t Zu = vreinterpretq_u32_u64(vzip1q_u64(vreinterpretq_u64_u32(t01_hi), vreinterpretq_u64_u32(t23_hi)));
+        const uint32x4_t Wu = vreinterpretq_u32_u64(vzip2q_u64(vreinterpretq_u64_u32(t01_hi), vreinterpretq_u64_u32(t23_hi)));
+        const uint32x4_t in_max = vmaxq_u32(vmaxq_u32(vshlq_n_u32(Xu, 1), vshlq_n_u32(Yu, 1)),
+                                            vmaxq_u32(vshlq_n_u32(Zu, 1), vshlq_n_u32(Wu, 1)));
+        const float32x4_t X = vreinterpretq_f32_u32(Xu);
+        const float32x4_t Y = vreinterpretq_f32_u32(Yu);
+        const float32x4_t Z = vreinterpretq_f32_u32(Zu);
+        const float32x4_t lsq = vfmaq_f32(vfmaq_f32(vmulq_f32(X, X), Y, Y), Z, Z);
+        const uint32x4_t  lu  = vreinterpretq_u32_f32(lsq);
+        const uint32x4_t  le  = vandq_u32(vshrq_n_u32(lu, 23), vdupq_n_u32(0xFFu));
+        const uint32x4_t  bad = vorrq_u32(vcgeq_u32(in_max, vdupq_n_u32(XFORM_SAFE_LIM2)),
+                                          vcgeq_u32(vsubq_u32(le, vdupq_n_u32(1u)), vdupq_n_u32(250u)));
+        if (SPR_UNLIKELY(vmaxvq_u32(bad) != 0u)) {
+            skin_norm4_exact(ptr, csr);
+            continue;
+        }
+        const float32x4_t inv = rsq4_neon(lu);
+        const float32x4_t s0  = vsetq_lane_f32(1.0f, vdupq_laneq_f32(inv, 0), 3);
+        const float32x4_t s1  = vsetq_lane_f32(1.0f, vdupq_laneq_f32(inv, 1), 3);
+        const float32x4_t s2  = vsetq_lane_f32(1.0f, vdupq_laneq_f32(inv, 2), 3);
+        const float32x4_t s3  = vsetq_lane_f32(1.0f, vdupq_laneq_f32(inv, 3), 3);
+        skin_st(ptr +  0, skin_canon(vmulq_f32(vreinterpretq_f32_u32(v0), s0)));
+        skin_st(ptr + 16, skin_canon(vmulq_f32(vreinterpretq_f32_u32(v1), s1)));
+        skin_st(ptr + 32, skin_canon(vmulq_f32(vreinterpretq_f32_u32(v2), s2)));
+        skin_st(ptr + 48, skin_canon(vmulq_f32(vreinterpretq_f32_u32(v3), s3)));
+    }
+}
+
+/* 4-bone weighted matrix blend + position skinning for a chunk of `cnt` vertices */
+static __attribute__((noinline)) void skin_chunk_4bone(
+    const uint8_t* mbase, const uint8_t* wptr, uint8_t* posPtr, uint8_t* scratch,
+    uint32_t cnt, uint32_t csr)
+{
+    const float32x4_t inv255 = vreinterpretq_f32_u32(vdupq_n_u32(0x3B808080u));
+    for (uint32_t v = 0; v < cnt; v++, wptr += 8, posPtr += 16, scratch += 48) {
+        const uint32_t w_arr[4] = { wptr[0], wptr[2], wptr[4], wptr[6] };
+        const float32x4_t wf = vmulq_f32(vcvtq_f32_u32(vld1q_u32(w_arr)), inv255);
+        const uint8_t* b0 = mbase + 48u * (uint32_t)wptr[1];
+        const uint8_t* b1 = mbase + 48u * (uint32_t)wptr[3];
+        const uint8_t* b2 = mbase + 48u * (uint32_t)wptr[5];
+        const uint8_t* b3 = mbase + 48u * (uint32_t)wptr[7];
+
+        float32x4_t d0 = vmulq_laneq_f32(skin_ld(b0 +  0), wf, 0);
+        float32x4_t d1 = vmulq_laneq_f32(skin_ld(b0 + 16), wf, 0);
+        float32x4_t d2 = vmulq_laneq_f32(skin_ld(b0 + 32), wf, 0);
+        d0 = vfmaq_laneq_f32(d0, skin_ld(b1 +  0), wf, 1);
+        d1 = vfmaq_laneq_f32(d1, skin_ld(b1 + 16), wf, 1);
+        d2 = vfmaq_laneq_f32(d2, skin_ld(b1 + 32), wf, 1);
+        d0 = vfmaq_laneq_f32(d0, skin_ld(b2 +  0), wf, 2);
+        d1 = vfmaq_laneq_f32(d1, skin_ld(b2 + 16), wf, 2);
+        d2 = vfmaq_laneq_f32(d2, skin_ld(b2 + 32), wf, 2);
+        d0 = skin_canon(vfmaq_laneq_f32(d0, skin_ld(b3 +  0), wf, 3));
+        d1 = skin_canon(vfmaq_laneq_f32(d1, skin_ld(b3 + 16), wf, 3));
+        d2 = skin_canon(vfmaq_laneq_f32(d2, skin_ld(b3 + 32), wf, 3));
+
+        const float32x4_t tr = (float32x4_t){ vgetq_lane_f32(d0, 3), vgetq_lane_f32(d1, 3), vgetq_lane_f32(d2, 3), 0.0f };
+        const float32x4_t d0c = vsetq_lane_f32(1.0f, d0, 3);
+        const float32x4_t d1c = vsetq_lane_f32(0.0f, d1, 3);
+        const float32x4_t d2c = vsetq_lane_f32(0.0f, d2, 3);
+        skin_st(scratch +  0, d0c);
+        skin_st(scratch + 16, d1c);
+        skin_st(scratch + 32, d2c);
+
+        const float32x4_t pos = skin_ld(posPtr);
+        if (SPR_UNLIKELY(skin_vec_unsafe(pos))) {
+            skin_pos_exact(posPtr, pos, d0c, d1c, d2c, tr, csr);
+            continue;
+        }
+        float32x4_t r = vfmaq_f32(tr, pos, d0c);
+        r = vfmaq_f32(r, skin_yzx(pos), d1c);
+        r = skin_canon(vfmaq_f32(r, skin_zxy(pos), d2c));
+        skin_st(posPtr, r);
+    }
+}
+
+/* 1-bone rigid matrix copy + position skinning for a chunk of `cnt` vertices */
+static __attribute__((noinline)) void skin_chunk_1bone(
+    const uint8_t* mbase, const uint8_t* wptr, uint8_t* posPtr, uint8_t* scratch,
+    uint32_t cnt, uint32_t csr)
+{
+    for (uint32_t v = 0; v < cnt; v++, wptr++, posPtr += 16, scratch += 48) {
+        const uint8_t* b = mbase + 48u * (uint32_t)wptr[0];
+        const float32x4_t d0 = skin_ld(b +  0);
+        const float32x4_t d1 = skin_ld(b + 16);
+        const float32x4_t d2 = skin_ld(b + 32);
+        const float32x4_t tr = (float32x4_t){ vgetq_lane_f32(d0, 3), vgetq_lane_f32(d1, 3), vgetq_lane_f32(d2, 3), 0.0f };
+        const float32x4_t d0c = vsetq_lane_f32(1.0f, d0, 3);
+        const float32x4_t d1c = vsetq_lane_f32(0.0f, d1, 3);
+        const float32x4_t d2c = vsetq_lane_f32(0.0f, d2, 3);
+        skin_st(scratch +  0, d0c);
+        skin_st(scratch + 16, d1c);
+        skin_st(scratch + 32, d2c);
+
+        const float32x4_t pos = skin_ld(posPtr);
+        if (SPR_UNLIKELY(skin_vec_unsafe(pos))) {
+            skin_pos_exact(posPtr, pos, d0c, d1c, d2c, tr, csr);
+            continue;
+        }
+        float32x4_t r = vfmaq_f32(tr, pos, d0c);
+        r = vfmaq_f32(r, skin_yzx(pos), d1c);
+        r = skin_canon(vfmaq_f32(r, skin_zxy(pos), d2c));
+        skin_st(posPtr, r);
+    }
+}
+
+/* Adjoint/cofactor 3x3 normal skinning for non-uniform scale (exact match to 0x0D9E8 / 0x0DA28) */
+static __attribute__((noinline)) void skin_chunk_cofactor(
+    const uint8_t* scratch, uint8_t* normPtr, uint32_t cnt, uint32_t csr)
+{
+    for (uint32_t v = 0; v < cnt; v++, scratch += 48, normPtr += 16) {
+        const float32x4_t d0 = skin_ld(scratch +  0);
+        const float32x4_t d1 = skin_ld(scratch + 16);
+        const float32x4_t d2 = skin_ld(scratch + 32);
+        const float32x4_t d0y = skin_yzx(d0), d0z = skin_zxy(d0);
+        const float32x4_t d1y = skin_yzx(d1), d1z = skin_zxy(d1);
+        const float32x4_t d2y = skin_yzx(d2), d2z = skin_zxy(d2);
+        /* SPU fms(a, b, c) == a*b - c == -vfmsq_f32(c, a, b) == vfmaq_f32(-c, a, b) */
+        const float32x4_t c0 = skin_canon(vfmaq_f32(vnegq_f32(vmulq_f32(d2z, d1y)), d0y, d0z));
+        const float32x4_t c1 = skin_canon(vfmaq_f32(vnegq_f32(vmulq_f32(d2y, d0z)), d1z, d1y));
+        const float32x4_t c2 = skin_canon(vfmaq_f32(vnegq_f32(vmulq_f32(d1z, d0y)), d2y, d2z));
+
+        const float32x4_t n = skin_ld(normPtr);
+        if (SPR_UNLIKELY(skin_vec_unsafe(n) || skin_vec_unsafe(c0) || skin_vec_unsafe(c1) || skin_vec_unsafe(c2))) {
+            spr_csr(csr);
+            const Q q0 = skin_f_to_q(d0), q1 = skin_f_to_q(d1), q2 = skin_f_to_q(d2);
+            const Q qc0 = spu_fms(skin_yzx_q(q0), skin_zxy_q(q0), spu_fm(skin_zxy_q(q2), skin_yzx_q(q1)));
+            const Q qc1 = spu_fms(skin_zxy_q(q1), skin_yzx_q(q1), spu_fm(skin_yzx_q(q2), skin_zxy_q(q0)));
+            const Q qc2 = spu_fms(skin_yzx_q(q2), skin_zxy_q(q2), spu_fm(skin_zxy_q(q1), skin_yzx_q(q0)));
+            const Q qn = skin_f_to_q(n);
+            const Q qr = spu_fma(qc2, skin_zxy_q(qn), spu_fma(qc1, skin_yzx_q(qn), spu_fm(qc0, qn)));
+            skin_st(normPtr, skin_q_to_f(qr));
+            spr_csr(SPR_CSR_RZ);
+            continue;
+        }
+        float32x4_t r = vmulq_f32(c0, n);
+        r = vfmaq_f32(r, c1, skin_yzx(n));
+        r = skin_canon(vfmaq_f32(r, c2, skin_zxy(n)));
+        skin_st(normPtr, r);
+    }
+}
+
+/* 3x3 vector stream skinning (1, 2, or 3 streams, exact match to 0xDCE0 / 0xDDC0 / 0xDF14) */
+static __attribute__((noinline)) void skin_chunk_vecs(
+    const uint8_t* scratch, uint8_t* s0, uint8_t* s1, uint8_t* s2, uint32_t numVec, uint32_t cnt, uint32_t csr)
+{
+    for (uint32_t v = 0; v < cnt; v++, scratch += 48) {
+        const float32x4_t d0 = skin_ld(scratch +  0);
+        const float32x4_t d1 = skin_ld(scratch + 16);
+        const float32x4_t d2 = skin_ld(scratch + 32);
+        uint8_t* const ptrs[3] = { s0, s1, s2 };
+        for (uint32_t s = 0; s < numVec; s++) {
+            uint8_t* p = ptrs[s] + 16u * v;
+            const float32x4_t vec = skin_ld(p);
+            if (SPR_UNLIKELY(skin_vec_unsafe(vec))) {
+                skin_vec_exact(p, vec, d0, d1, d2, csr);
+                continue;
+            }
+            float32x4_t r = vmulq_f32(vec, d0);
+            r = vfmaq_f32(r, skin_yzx(vec), d1);
+            r = skin_canon(vfmaq_f32(r, skin_zxy(vec), d2));
+            skin_st(p, r);
+        }
+    }
+}
+
+static int edge_skin(u128* const gpr, uint8_t* ls, uint32_t csr)
+{
+    const uint32_t S = gpr[3]._u32[0], M = gpr[4]._u32[0];
+    const uint32_t matCount = gpr[5]._u32[0], W = gpr[6]._u32[0];
+    const uint32_t sp = gpr[1]._u32[0];
+
+    if ((sp & 15u) || sp < 0x400u || sp > SPU_LS_SIZE - 0x20u ||
+        (S & 15u) || S > SPU_LS_SIZE - 0x180u) {
+        if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (!q_eq(lq(ls, 0xEFA0u), 0x04050607u, 0x08090A0Bu, 0x00010203u, 0x0C0D0E0Fu) ||
+        !q_eq(lq(ls, 0xEE40u), 0x80808000u, 0x80808002u, 0x80808004u, 0x80808006u)) {
+        if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    const uint8_t flags0   = ls[S + 0u];
+    const uint32_t skinMode = ls[S + 6u] & 0x0Fu;
+    /* Early exit paths (skip flag or zero matrices/mode): replicate stack prologue & return */
+    if ((flags0 & 0x10u) || matCount == 0u || skinMode == 0u) {
+        if (!idx_disjoint(sp - 0x330u, sp + 0x20u, S, S + 0x180u) ||
+            !idx_disjoint(sp - 0x330u, sp + 0x20u, 0x4000u, 0xF6B0u)) {
+            if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+            return 0;
+        }
+        sq(ls, sp + 0x10u, gpr[0]);
+        for (int r = 80; r <= 107; r++) sq(ls, sp - 16u * (uint32_t)(r - 79), gpr[r]);
+        sq(ls, sp - 0x330u, gpr[1]);
+        return 1;
+    }
+    /* Missing extra uniform table -> assert 0xE6C0, let region handle */
+    if ((flags0 & 0x80u) == 0u) {
+        if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    const uint32_t matFmt   = ls[S + 7u];
+    const uint32_t numVerts = ls_rd16(ls, S + 8u);
+    if (numVerts == 0u || matCount > 256u) {
+        if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    const uint32_t verts4   = (numVerts + 3u) & ~3u;
+    const uint32_t verts8   = (numVerts + 7u) & ~7u;
+    const int is4Bone       = (skinMode <= 3u);
+    const int doNorm        = (skinMode != 1u && skinMode != 4u);
+    const uint32_t posPtr   = word_at(ls, S + 0x5Cu);
+    const uint32_t normPtr  = word_at(ls, S + 0x60u);
+    const int nonUnif       = (skinMode == 3u || skinMode == 6u) && (normPtr != 0u);
+
+    uint32_t vecPtrs[8];
+    uint32_t numVec = 0u;
+    if (!nonUnif && normPtr != 0u) vecPtrs[numVec++] = normPtr;
+    uint32_t tanPtrs[4], binPtrs[4];
+    for (uint32_t i = 0; i < 4u; i++) {
+        tanPtrs[i] = word_at(ls, S + 0x64u + 4u * i);
+        binPtrs[i] = word_at(ls, S + 0x74u + 4u * i);
+        if (tanPtrs[i]) vecPtrs[numVec++] = tanPtrs[i];
+        if (binPtrs[i]) vecPtrs[numVec++] = binPtrs[i];
+    }
+    if (numVec > 3u) {
+        if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    const uint32_t spNew = sp - 0x330u;
+    uint32_t scratchPtr, chunkMax;
+    if (verts4 > 11u) {
+        const uint32_t extraIdx = flags0 & 15u;
+        scratchPtr = word_at(ls, S + 0x10u + 4u * extraIdx);
+        chunkMax   = (verts4 / 3u) & ~3u;
+        if (!chunkMax) { if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED); return 0; }
+    } else {
+        scratchPtr = spNew + 0xB0u;
+        chunkMax   = 4u;
+    }
+
+    const uint32_t matInBytes  = matCount * ((matFmt == 1u || matFmt == 2u) ? 64u : 48u);
+    const uint32_t matOutBytes = matCount * 48u;
+    const uint32_t wBytes      = is4Bone ? (verts4 * 8u) : verts4;
+    const uint32_t posBytes    = verts4 * 16u;
+    const uint32_t normBytes   = (doNorm ? verts8 : verts4) * 16u;
+    const uint32_t scrBytes    = (verts4 < chunkMax ? verts4 : chunkMax) * 48u;
+
+    /* Alignment and bounds checks */
+    if ((M & 15u) || (posPtr & 15u) || (scratchPtr & 15u) ||
+        (is4Bone && (W & 15u)) ||
+        M > SPU_LS_SIZE - matInBytes || W > SPU_LS_SIZE - wBytes ||
+        posPtr > SPU_LS_SIZE - posBytes || scratchPtr > SPU_LS_SIZE - scrBytes) {
+        if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (nonUnif && ((normPtr & 15u) || normPtr > SPU_LS_SIZE - normBytes)) {
+        if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    for (uint32_t s = 0; s < numVec; s++) {
+        if ((vecPtrs[s] & 15u) || vecPtrs[s] > SPU_LS_SIZE - normBytes) {
+            if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+            return 0;
+        }
+    }
+
+    /* Validate all bone indices stay within matCount before writing anything */
+    if (is4Bone) {
+        for (uint32_t v = 0; v < verts4; v++) {
+            const uint8_t* wp = ls + W + 8u * v;
+            if (wp[1] >= matCount || wp[3] >= matCount || wp[5] >= matCount || wp[7] >= matCount) {
+                if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+                return 0;
+            }
+        }
+    } else {
+        for (uint32_t v = 0; v < verts4; v++) {
+            if (ls[W + v] >= matCount) {
+                if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+                return 0;
+            }
+        }
+    }
+
+    /* Overlap guard via spans_ok (scratchPtr may live inside stack frame when verts4 <= 11) */
+    Span sp_arr[14];
+    int ns = 0;
+    sp_arr[ns++] = (Span){ spNew, sp + 0x20u, (verts4 <= 11u) ? 2 : 1 };
+    sp_arr[ns++] = (Span){ S, S + 0x180u, 1 };
+    sp_arr[ns++] = (Span){ M, M + (matInBytes > matOutBytes ? matInBytes : matOutBytes), (matFmt <= 2u) ? 1 : 0 };
+    sp_arr[ns++] = (Span){ W & ~15u, ((W + wBytes + 15u) & ~15u), 0 };
+    sp_arr[ns++] = (Span){ posPtr, posPtr + posBytes, 1 };
+    if (verts4 > 11u) sp_arr[ns++] = (Span){ scratchPtr, scratchPtr + scrBytes, 1 };
+    if (nonUnif)      sp_arr[ns++] = (Span){ normPtr, normPtr + normBytes, 1 };
+    for (uint32_t s = 0; s < numVec; s++)
+        sp_arr[ns++] = (Span){ vecPtrs[s], vecPtrs[s] + normBytes, 1 };
+    sp_arr[ns++] = (Span){ 0x4000u, 0xF6B0u, 0 };
+    if (!spans_ok(sp_arr, ns)) {
+        if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    /* Check bone matrices are within safe float range BEFORE modifying LS */
+    if (SPR_UNLIKELY(!skin_mats_safe_check(ls + M, matCount, matFmt))) {
+        if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    /* Prologue stack writes (identical to 0x0D0A8 + 0x0D3C0/0x0D3F0) */
+    sq(ls, sp + 0x10u, gpr[0]);
+    for (int r = 80; r <= 107; r++) sq(ls, sp - 16u * (uint32_t)(r - 79), gpr[r]);
+    sq(ls, spNew, gpr[1]);
+
+    /* Convert matrices in-place to diagonal-swizzled 3x4 */
+    if (matFmt <= 2u) (void)skin_convert_and_check_mats(ls + M, matCount, matFmt);
+
+    /* Replicate 0x0D3C0 / 0x0D3F0 stack array writes at spNew + 0x20 .. */
+    {
+        /* 0x0D3C0 writes full quadword from 0x64D0 (lq(S+0x60)) to spNew + 0x20 */
+        sq(ls, spNew + 0x20u, lq(ls, S + 0x60u));
+        uint32_t idx = (!nonUnif && normPtr != 0u) ? 1u : 0u;
+        for (uint32_t i = 0; i < 4u; i++) {
+            /* 0x64D8 returns rotqby(lq(S + 0x64 + 4*i), S + 0x64 + 4*i) */
+            const uint32_t ta = S + 0x64u + 4u * i;
+            const Q tq = spu_rotqby(lq(ls, ta), splat4(ta));
+            sq(ls, spNew + 0x20u + 16u * idx, tq);
+            if (tq._u32[0]) idx++;
+            const uint32_t ba = S + 0x74u + 4u * i;
+            const Q bq = spu_rotqby(lq(ls, ba), splat4(ba));
+            sq(ls, spNew + 0x20u + 16u * idx, bq);
+            if (bq._u32[0]) idx++;
+        }
+    }
+
+    /* Main chunk loop */
+    uint32_t rem   = verts4;
+    uint32_t curW  = W;
+    uint32_t curP  = posPtr;
+    uint32_t curN  = normPtr;
+    uint32_t curV[3] = {
+        numVec > 0 ? vecPtrs[0] : 0u,
+        numVec > 1 ? vecPtrs[1] : 0u,
+        numVec > 2 ? vecPtrs[2] : 0u
+    };
+    while (rem > 0u) {
+        const uint32_t cnt = (rem > chunkMax) ? chunkMax : rem;
+        if (is4Bone) {
+            skin_chunk_4bone(ls + M, ls + curW, ls + curP, ls + scratchPtr, cnt, csr);
+            curW += cnt * 8u;
+        } else {
+            skin_chunk_1bone(ls + M, ls + curW, ls + curP, ls + scratchPtr, cnt, csr);
+            curW += cnt;
+        }
+        curP += cnt * 16u;
+
+        if (nonUnif) {
+            skin_chunk_cofactor(ls + scratchPtr, ls + curN, cnt, csr);
+            curN += cnt * 16u;
+        }
+        if (numVec > 0u) {
+            skin_chunk_vecs(ls + scratchPtr,
+                            ls + curV[0],
+                            numVec > 1 ? ls + curV[1] : NULL,
+                            numVec > 2 ? ls + curV[2] : NULL,
+                            numVec, cnt, csr);
+            for (uint32_t s = 0; s < numVec; s++) curV[s] += cnt * 16u;
+        }
+        rem -= cnt;
+    }
+
+    /* Optional normalize pass (0x0E0E4 -> 0x06E98) */
+    if (doNorm) {
+        /* Order matches 0xE170/0xE180/0xE190/0xE1A0 (all streams are disjoint) */
+        for (uint32_t s = 0; s < numVec; s++)
+            skin_normalize_stream(ls + vecPtrs[s], numVerts, csr);
+        if (nonUnif)
+            skin_normalize_stream(ls + normPtr, numVerts, csr);
+    }
+
+    /* Free bone matrices & weights scratch pointer (0x0E148 -> 0x064A8) */
+    ls_w32(ls, S + 0x58u, (M > W) ? W : M);
+    return 1;
+}
+
+/* ================================================================== 0x0A798: triangle culling */
+/* Exact fallback for 4 triangles when any vertex coordinate has |x| or |y| >= 2^27 (0x9A000000). */
+#define CULL_SAFE_LIM2 (0x4D000000u << 1)
+
+static __attribute__((cold, noinline)) uint32_t cull_group_exact(
+    uint32x4_t x0v, uint32x4_t y0v, uint32x4_t x1v, uint32x4_t y1v,
+    uint32x4_t x2v, uint32x4_t y2v, uint32x4_t frustumCull, uint32x4_t inScreen,
+    uint32_t signFlipWord, uint32_t scaleWord, int doBackface, uint32_t csr)
+{
+    spr_csr(csr);
+    Q x0, y0, x1, y1, x2, y2, fr, inS;
+    vst1q_u32(x0._u32, x0v); vst1q_u32(y0._u32, y0v);
+    vst1q_u32(x1._u32, x1v); vst1q_u32(y1._u32, y1v);
+    vst1q_u32(x2._u32, x2v); vst1q_u32(y2._u32, y2v);
+    vst1q_u32(fr._u32, frustumCull);
+    vst1q_u32(inS._u32, inScreen);
+
+    const Q scale = splat4(scaleWord);
+    const Q half  = splat4(0x3F000000u);
+    const Q ix0 = spu_cflts(spu_fma(x0, scale, half), 173);
+    const Q ix1 = spu_cflts(spu_fma(x1, scale, half), 173);
+    const Q ix2 = spu_cflts(spu_fma(x2, scale, half), 173);
+    const Q iy0 = spu_cflts(spu_fma(y0, scale, half), 173);
+    const Q iy1 = spu_cflts(spu_fma(y1, scale, half), 173);
+    const Q iy2 = spu_cflts(spu_fma(y2, scale, half), 173);
+    const Q sameX = spu_and(spu_ceq(ix0, ix1), spu_ceq(ix1, ix2));
+    const Q sameY = spu_and(spu_ceq(iy0, iy1), spu_ceq(iy1, iy2));
+    const Q subCull = spu_and(inS, spu_or(sameX, sameY));
+
+    Q cull = spu_or(fr, subCull);
+    if (doBackface) {
+        const Q dx01 = spu_fs(x1, x0);
+        const Q dx02 = spu_fs(x2, x0);
+        const Q dy01 = spu_fs(y1, y0);
+        const Q dy02 = spu_fs(y2, y0);
+        const Q prod = spu_fm(dy01, dx02);
+        const Q det  = spu_fms(dx01, dy02, prod);
+        const Q detF = spu_xor(splat4(signFlipWord), det);
+        const Q bf   = spu_and(inS, spu_fcgt(detF, splat4(0u)));
+        cull = spu_or(cull, bf);
+    }
+    spr_csr(SPR_CSR_RZ);
+    return ((cull._u32[0] & 1u) << 3) | ((cull._u32[1] & 1u) << 2) |
+           ((cull._u32[2] & 1u) << 1) |  (cull._u32[3] & 1u);
+}
+
+static inline uint32_t cull_max_idx(const uint8_t* p, uint32_t count)
+{
+    uint16x8_t vmax = vdupq_n_u16(0u);
+    uint32_t i = 0;
+    for (; i + 8u <= count; i += 8u) {
+        const uint16x8_t v = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(p + 2u * i)));
+        vmax = vmaxq_u16(vmax, v);
+    }
+    uint32_t m = vmaxvq_u16(vmax);
+    for (; i < count; i++) {
+        const uint32_t v = ((uint32_t)p[2u * i] << 8) | (uint32_t)p[2u * i + 1u];
+        if (v > m) m = v;
+    }
+    return m;
+}
+
+/* Load 4 screen-space vertices {sx, sy, mask, 0} and transpose into SOA (x, y, m). */
+static inline void cull_load4_soa(const uint8_t* vbase, uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3,
+                                  uint32x4_t* ox, uint32x4_t* oy, uint32x4_t* om)
+{
+    const uint32x4_t a = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(vbase + (i0 << 4))));
+    const uint32x4_t b = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(vbase + (i1 << 4))));
+    const uint32x4_t c = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(vbase + (i2 << 4))));
+    const uint32x4_t d = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(vbase + (i3 << 4))));
+    const uint32x4_t xy01 = vzip1q_u32(a, b);
+    const uint32x4_t xy23 = vzip1q_u32(c, d);
+    const uint32x4_t mz01 = vzip2q_u32(a, b);
+    const uint32x4_t mz23 = vzip2q_u32(c, d);
+    *ox = vreinterpretq_u32_u64(vzip1q_u64(vreinterpretq_u64_u32(xy01), vreinterpretq_u64_u32(xy23)));
+    *oy = vreinterpretq_u32_u64(vzip2q_u64(vreinterpretq_u64_u32(xy01), vreinterpretq_u64_u32(xy23)));
+    *om = vreinterpretq_u32_u64(vzip1q_u64(vreinterpretq_u64_u32(mz01), vreinterpretq_u64_u32(mz23)));
+}
+
+static __attribute__((noinline)) uint32_t cull_loop_neon(
+    uint8_t* ls, const uint8_t* vbase, uint32_t idxPtr, uint32_t numTris,
+    uint32_t signFlipWord, uint32_t scaleWord, int doBackface, uint32_t csr,
+    uint32_t* outLastPtr, uint8_t lastComp[32])
+{
+    const uint32_t numGroups = (numTris + 3u) >> 2;
+    const uint32_t rem = numTris & 3u;
+    const uint32_t tailMask = rem ? (15u >> rem) : 0u;
+
+    const float32x4_t zero_f   = vdupq_n_f32(0.0f);
+    const float32x4_t half_f   = vdupq_n_f32(0.5f);
+    const float32x4_t scale_f  = vreinterpretq_f32_u32(vdupq_n_u32(scaleWord));
+    const uint32x4_t  signFlip = vdupq_n_u32(signFlipWord);
+    const uint32x4_t  k_fc     = vdupq_n_u32(0xFCu);
+    const uint32x4_t  k_2      = vdupq_n_u32(2u);
+    const uint32x4_t  k_4      = vdupq_n_u32(4u);
+    const uint32x4_t  k_bits   = { 8u, 4u, 2u, 1u };
+
+    const uint8_t* src = ls + idxPtr;
+    uint8_t*       dst = ls + idxPtr;
+    uint32_t surviving = 0u;
+    uint32_t lastOutPtr = idxPtr;
+
+    for (uint32_t g = 0; g < numGroups; g++, src += 24u) {
+        const uint32_t isLast = (g + 1u == numGroups);
+        uint8_t triBytes[24];
+        uint32_t i0[4], i1[4], i2[4];
+
+        if (!SPR_UNLIKELY(isLast && rem != 0u)) {
+            memcpy(triBytes, src, 24u);
+            for (int t = 0; t < 4; t++) {
+                i0[t] = ((uint32_t)triBytes[6 * t + 0] << 8) | triBytes[6 * t + 1];
+                i1[t] = ((uint32_t)triBytes[6 * t + 2] << 8) | triBytes[6 * t + 3];
+                i2[t] = ((uint32_t)triBytes[6 * t + 4] << 8) | triBytes[6 * t + 5];
+            }
+        } else {
+            memcpy(triBytes, src, 6u * rem);
+            for (uint32_t t = 0; t < rem; t++) {
+                i0[t] = ((uint32_t)triBytes[6 * t + 0] << 8) | triBytes[6 * t + 1];
+                i1[t] = ((uint32_t)triBytes[6 * t + 2] << 8) | triBytes[6 * t + 3];
+                i2[t] = ((uint32_t)triBytes[6 * t + 4] << 8) | triBytes[6 * t + 5];
+            }
+            for (uint32_t t = rem; t < 4u; t++) { i0[t] = i0[0]; i1[t] = i1[0]; i2[t] = i2[0]; }
+        }
+
+        uint32x4_t x0, y0, m0, x1, y1, m1, x2, y2, m2;
+        cull_load4_soa(vbase, i0[0], i0[1], i0[2], i0[3], &x0, &y0, &m0);
+        cull_load4_soa(vbase, i1[0], i1[1], i1[2], i1[3], &x1, &y1, &m1);
+        cull_load4_soa(vbase, i2[0], i2[1], i2[2], i2[3], &x2, &y2, &m2);
+
+        const uint32x4_t andM        = vandq_u32(vandq_u32(m0, m1), m2);
+        const uint32x4_t orM         = vorrq_u32(vorrq_u32(m0, m1), m2);
+        const uint32x4_t frustumCull = vtstq_u32(andM, k_fc);
+        const uint32x4_t inScreen    = vandq_u32(vtstq_u32(andM, k_2), vceqzq_u32(vandq_u32(orM, k_4)));
+
+        const uint32x4_t umax = vmaxq_u32(
+            vmaxq_u32(vshlq_n_u32(x0, 1), vshlq_n_u32(y0, 1)),
+            vmaxq_u32(vmaxq_u32(vshlq_n_u32(x1, 1), vshlq_n_u32(y1, 1)),
+                      vmaxq_u32(vshlq_n_u32(x2, 1), vshlq_n_u32(y2, 1))));
+
+        uint32_t mask;
+        if (!SPR_UNLIKELY(vmaxvq_u32(umax) >= CULL_SAFE_LIM2)) {
+            const float32x4_t fx0 = vreinterpretq_f32_u32(x0), fy0 = vreinterpretq_f32_u32(y0);
+            const float32x4_t fx1 = vreinterpretq_f32_u32(x1), fy1 = vreinterpretq_f32_u32(y1);
+            const float32x4_t fx2 = vreinterpretq_f32_u32(x2), fy2 = vreinterpretq_f32_u32(y2);
+
+            const int32x4_t ix0 = vcvtq_s32_f32(vfmaq_f32(half_f, fx0, scale_f));
+            const int32x4_t ix1 = vcvtq_s32_f32(vfmaq_f32(half_f, fx1, scale_f));
+            const int32x4_t ix2 = vcvtq_s32_f32(vfmaq_f32(half_f, fx2, scale_f));
+            const int32x4_t iy0 = vcvtq_s32_f32(vfmaq_f32(half_f, fy0, scale_f));
+            const int32x4_t iy1 = vcvtq_s32_f32(vfmaq_f32(half_f, fy1, scale_f));
+            const int32x4_t iy2 = vcvtq_s32_f32(vfmaq_f32(half_f, fy2, scale_f));
+            const uint32x4_t sameX = vandq_u32(vceqq_s32(ix0, ix1), vceqq_s32(ix1, ix2));
+            const uint32x4_t sameY = vandq_u32(vceqq_s32(iy0, iy1), vceqq_s32(iy1, iy2));
+            uint32x4_t cullVec = vorrq_u32(frustumCull, vandq_u32(inScreen, vorrq_u32(sameX, sameY)));
+
+            if (doBackface) {
+                const float32x4_t dx01 = vsubq_f32(fx1, fx0);
+                const float32x4_t dx02 = vsubq_f32(fx2, fx0);
+                const float32x4_t dy01 = vsubq_f32(fy1, fy0);
+                const float32x4_t dy02 = vsubq_f32(fy2, fy0);
+                const float32x4_t prod = vmulq_f32(dy01, dx02);
+                const float32x4_t det  = vfmaq_f32(vnegq_f32(prod), dx01, dy02);
+                const float32x4_t detF = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(det), signFlip));
+                cullVec = vorrq_u32(cullVec, vandq_u32(inScreen, vcgtq_f32(detF, zero_f)));
+            }
+            mask = vaddvq_u32(vandq_u32(cullVec, k_bits));
+        } else {
+            mask = cull_group_exact(x0, y0, x1, y1, x2, y2, frustumCull, inScreen,
+                                    signFlipWord, scaleWord, doBackface, csr);
+        }
+
+        if (SPR_UNLIKELY(isLast)) {
+            mask |= tailMask;
+            lastOutPtr = (uint32_t)(dst - ls);
+            memset(lastComp, 0, 32u);
+            uint8_t* lc = lastComp;
+            if (!(mask & 8u)) { memcpy(lc, triBytes +  0u, 6u); lc += 6u; }
+            if (!(mask & 4u)) { memcpy(lc, triBytes +  6u, 6u); lc += 6u; }
+            if (!(mask & 2u)) { memcpy(lc, triBytes + 12u, 6u); lc += 6u; }
+            if (!(mask & 1u)) { memcpy(lc, triBytes + 18u, 6u); lc += 6u; }
+        }
+
+        if (mask == 0u) {
+            if (dst != src) memcpy(dst, triBytes, 24u);
+            dst += 24u;
+            surviving += 4u;
+        } else if (mask != 15u) {
+            if (!(mask & 8u)) { memcpy(dst, triBytes +  0u, 6u); dst += 6u; surviving++; }
+            if (!(mask & 4u)) { memcpy(dst, triBytes +  6u, 6u); dst += 6u; surviving++; }
+            if (!(mask & 2u)) { memcpy(dst, triBytes + 12u, 6u); dst += 6u; surviving++; }
+            if (!(mask & 1u)) { memcpy(dst, triBytes + 18u, 6u); dst += 6u; surviving++; }
+        }
+    }
+
+    *outLastPtr = lastOutPtr;
+    return surviving;
+}
+
+static int edge_cull(spu_context* ctx, u128* const gpr, uint8_t* ls, uint32_t csr)
+{
+    const uint32_t S          = gpr[3]._u32[0];
+    const uint32_t cullMode   = gpr[4]._u32[0];
+    const uint32_t vertOffset = gpr[5]._u32[0];
+    const uint32_t sp         = gpr[1]._u32[0];
+
+    if ((sp & 15u) || sp < 0x400u || sp > SPU_LS_SIZE - 0x20u ||
+        (S & 15u) || S > SPU_LS_SIZE - 0x1B0u) {
+        if (s_stats) __atomic_fetch_add(&s_fb[5], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    const uint32_t spNew = sp - 0x80u;
+    const int skipTrim = infamous2_edge_skip_trim(ctx);
+
+    /* Fast path: culling disabled (cullMode == 0 or PS3_MESH_TRIM=0 / scaled res) */
+    if (skipTrim || cullMode == 0u) {
+        if (!idx_disjoint(spNew, sp + 0x20u, S, S + 0x1B0u)) {
+            if (s_stats) __atomic_fetch_add(&s_fb[5], 1, __ATOMIC_RELAXED);
+            return 0;
+        }
+        sq(ls, sp - 0x10u, gpr[80]);
+        sq(ls, sp - 0x20u, gpr[81]);
+        sq(ls, sp - 0x30u, gpr[82]);
+        sq(ls, sp + 0x10u, gpr[0]);
+        sq(ls, spNew,      gpr[1]);
+        if (word_at(ls, S + 0x0Cu) != 0xFFFFFFFFu)
+            ls_w32(ls, S + 0x58u, word_at(ls, S + 0x50u));
+        gpr[3] = spu_and(spu_rotqbyi(lq(ls, S + 0x1A0u), 14), splat4(0xFFFFu));
+        return 1;
+    }
+
+    /* Missing extra uniform table -> assert 0xE6C0; custom callback -> indirect call */
+    if ((ls[S] & 0x80u) == 0u || word_at(ls, S + 0x194u) != 0u) {
+        if (s_stats) __atomic_fetch_add(&s_fb[5], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    /* Verify Edge culling constant tables */
+    if (!q_eq(lq(ls, 0xE9A0u), 0xFFFFFFEFu, 0xFFFFFFDFu, 0u, 0u) ||
+        !q_eq(lq(ls, 0xE9B0u), 0x08080808u, 0x08080808u, 0x18181818u, 0x18181818u) ||
+        !q_eq(lq(ls, 0xEEE0u), 0x00010203u, 0x10111213u, 0x04050607u, 0x14151617u) ||
+        !q_eq(lq(ls, 0xEF10u), 0x00010203u, 0x04050607u, 0x10111213u, 0x14151617u) ||
+        !q_eq(lq(ls, 0xEF30u), 0x00010203u, 0x04050607u, 0x08090A0Bu, 0x0C0D0E0Fu) ||
+        !q_eq(lq(ls, 0xF010u), 0x08090A0Bu, 0x18191A1Bu, 0x80808080u, 0x80808080u) ||
+        !q_eq(lq(ls, 0xF040u), 0x18191A1Bu, 0x1C1D1E1Fu, 0x00010203u, 0x04050607u)) {
+        if (s_stats) __atomic_fetch_add(&s_fb[5], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    const uint32_t numIndices = ls_rd16(ls, S + 0x1A0u);
+    const uint32_t numTris    = numIndices / 3u;
+    const uint32_t cullType   = ls[S + 0x150u];
+    const uint32_t modeEff    = ((cullType == 5u) ? 0x80000000u : 0u) | cullMode;
+    if (numTris == 0u || (modeEff != 1u && modeEff != 2u && modeEff != 3u)) {
+        if (s_stats) __atomic_fetch_add(&s_fb[5], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    const uint32_t idxPtr   = word_at(ls, S + 0x50u);
+    const uint32_t idxBytes = (numTris * 6u + 15u) & ~15u;
+    const uint32_t end      = idxPtr + idxBytes;
+    const uint32_t posIdx   = ls[S] & 15u;
+    const uint32_t outPtr   = word_at(ls, S + 0x10u + 4u * posIdx);
+    const uint32_t inPtr    = word_at(ls, S + 0x5Cu);
+    const uint32_t numVerts = ls_rd16(ls, S + 8u);
+    const uint32_t vBytes   = ((numVerts + 3u) >> 2) * 64u;
+    const uint32_t vOffB    = vertOffset << 4;
+    const uint32_t vertsPtr = outPtr + vOffB;
+
+    if ((idxPtr & 15u) || (outPtr & 15u) || (inPtr & 15u) || !vBytes ||
+        idxPtr > SPU_LS_SIZE - idxBytes ||
+        inPtr  > SPU_LS_SIZE - vBytes ||
+        outPtr > SPU_LS_SIZE - vBytes ||
+        vertOffset > (SPU_LS_SIZE >> 4) || vertsPtr > SPU_LS_SIZE) {
+        if (s_stats) __atomic_fetch_add(&s_fb[5], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    const uint32_t maxIdx = cull_max_idx(ls + idxPtr, numTris * 3u);
+    const uint32_t vSpanBytes = (maxIdx + 1u) * 16u;
+    if (vSpanBytes > SPU_LS_SIZE - vertsPtr) {
+        if (s_stats) __atomic_fetch_add(&s_fb[5], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    /* Overlap guard covering both 0xA798 stack [spNew, sp+0x20), 0xA3C8 stack [spNew-0x30, spNew),
+     * S [S, S+0x1B0), idx [idxPtr, end), inPtr/outPtr (may alias each other), vertsPtr, and code/tables. */
+    Span sp_arr[8];
+    int ns = 0;
+    sp_arr[ns++] = (Span){ spNew - 0x30u, sp + 0x20u, 1 };
+    sp_arr[ns++] = (Span){ S, S + 0x1B0u, 1 };
+    sp_arr[ns++] = (Span){ idxPtr, end, 1 };
+    sp_arr[ns++] = (Span){ outPtr, outPtr + vBytes, 2 };
+    if (inPtr != outPtr)
+        sp_arr[ns++] = (Span){ inPtr, inPtr + vBytes, 0 };
+    if (vertsPtr < outPtr || vertsPtr + vSpanBytes > outPtr + vBytes)
+        sp_arr[ns++] = (Span){ vertsPtr, vertsPtr + vSpanBytes, 3 };
+    sp_arr[ns++] = (Span){ 0x4000u, 0xF6B0u, 0 };
+    if (!spans_ok(sp_arr, ns)) {
+        if (s_stats) __atomic_fetch_add(&s_fb[5], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    /* Run vertex transform 0x0A3C8 first; if it declines, LS has not been modified yet. */
+    u128 xf_gpr[81];
+    xf_gpr[0]  = V4(0xAD44u, 0u, 0u, 0u);
+    xf_gpr[1]  = spu_ai(gpr[1], -128);
+    xf_gpr[3]  = gpr[3];
+    xf_gpr[80] = gpr[4];
+    if (!edge_xform(xf_gpr, ls, csr)) {
+        if (s_stats) __atomic_fetch_add(&s_fb[5], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+
+    /* Prologue stack writes of 0x0A798 (disjoint from 0x0A3C8's [spNew-0x30, spNew)) */
+    sq(ls, sp - 0x10u, gpr[80]);
+    sq(ls, sp - 0x20u, gpr[81]);
+    sq(ls, sp - 0x30u, gpr[82]);
+    sq(ls, sp + 0x10u, gpr[0]);
+    sq(ls, spNew,      gpr[1]);
+
+    const int      doBackface   = (modeEff != 1u);
+    const uint32_t baseSign     = (modeEff == 2u) ? 0u : 0x80000000u;
+    const uint32_t idxModeHi    = (uint32_t)(ls[S + 6u] >> 4);
+    const uint32_t modeFlip     = (idxModeHi == 0u || idxModeHi == 2u) ? 0x80000000u : 0u;
+    const uint32_t signFlipWord = baseSign ^ modeFlip;
+    const uint32_t scaleWord    = (cullType == 3u || cullType == 4u) ? 0x40000000u : 0x3F800000u;
+
+    uint32_t lastOutPtr = idxPtr;
+    uint8_t  lastComp[32];
+    const uint32_t surviving = cull_loop_neon(ls, ls + vertsPtr, idxPtr, numTris,
+                                              signFlipWord, scaleWord, doBackface, csr, &lastOutPtr, lastComp);
+
+    /* Replicate exact final-iteration 3-quadword write (r19, r29, r4) of 0xAAF8 */
+    const uint32_t q0         = lastOutPtr & ~15u;
+    const uint32_t off        = lastOutPtr & 15u;
+    const uint32_t writtenEnd = idxPtr + surviving * 6u;
+    if (writtenEnd < q0 + 16u)
+        memset(ls + writtenEnd, 0, q0 + 16u - writtenEnd);
+    const uint32_t dst1 = ((int32_t)lastOutPtr > (int32_t)end - 17) ? (spNew + 0x30u) : (q0 + 16u);
+    const uint32_t dst2 = ((int32_t)lastOutPtr > (int32_t)end - 33) ? (spNew + 0x40u) : (q0 + 32u);
+    if (off) memcpy(ls + dst1, lastComp + (16u - off), off);
+    memcpy(ls + dst1 + off, lastComp + 16u, 16u - off);
+    if (off) memcpy(ls + dst2, lastComp + 16u + (16u - off), off);
+    memcpy(ls + dst2 + off, lastComp + 16u, 16u - off);
+
+    /* Epilogue 0xA9B0: store surviving index count to S+0x1A0, update free ptr S+0x58, return count in r3 */
+    const uint32_t survIdx = surviving * 3u;
+    ls[S + 0x1A0u] = (uint8_t)(survIdx >> 8);
+    ls[S + 0x1A1u] = (uint8_t)survIdx;
+    ls_w32(ls, S + 0x58u, (idxPtr + survIdx * 2u + 15u) & ~15u);
+    gpr[3] = splat4(survIdx);
+    return 1;
+}
+
 /* ================================================================== entries, modes, live compare */
 static inline int edge_ab(void)
 {
@@ -972,7 +2204,7 @@ int inf2_edge_test_flip;            /* 1 + an LS offset: the live compare's copy
 #else
 #define EDGE_TEST_FLIP(c) do { } while (0)
 #endif
-static const char* const k_kname[3] = { "dec 0x4448", "enc 0x99E8", "idx 0xC7B8" };
+static const char* const k_kname[6] = { "dec 0x4448", "enc 0x99E8", "idx 0xC7B8", "xform 0xA3C8", "skin 0xD0A8", "cull 0xA798" };
 
 static __attribute__((cold, noinline)) void edge_report(int k, const EdgeCmp* c, const uint8_t* ls,
                                                         const u128* gpr, uint32_t pc, const char* what)
@@ -1012,7 +2244,8 @@ static __attribute__((cold, noinline)) void edge_dump(int k, const EdgeCmp* c, c
     const unsigned n = __atomic_fetch_add(&s_dumped, 1, __ATOMIC_RELAXED);
     if (n >= 8) return;
     char path[512];
-    snprintf(path, sizeof path, "%s/edge_%s_%u.bin", s_dump, k == 0 ? "dec" : k == 1 ? "enc" : "idx", n);
+    static const char* const k_tag[6] = { "dec", "enc", "idx", "xform", "skin", "cull" };
+    snprintf(path, sizeof path, "%s/edge_%s_%u.bin", s_dump, k_tag[k], n);
     FILE* f = fopen(path, "wb");
     if (!f) return;
     fwrite(c->gpr_in, 16, 128, f);
@@ -1041,7 +2274,11 @@ static uint32_t edge_check_whole(int k, spu_context* ctx, uint8_t* ls, uint32_t 
     memcpy(c->ls, ls, SPU_LS_SIZE);
     memcpy(c->gpr, ctx->gpr, sizeof c->gpr);
     memcpy(c->gpr_in, ctx->gpr, sizeof c->gpr_in);
-    c->took = k == 0 ? edge_dec(c->gpr, c->ls, csr) : edge_idx(c->gpr, c->ls);
+    c->took = k == 0 ? edge_dec(c->gpr, c->ls, csr) :
+              k == 2 ? edge_idx(c->gpr, c->ls) :
+              k == 3 ? edge_xform(c->gpr, c->ls, csr) :
+              k == 4 ? edge_skin(c->gpr, c->ls, csr) :
+                       edge_cull(ctx, c->gpr, c->ls, csr);
     if (!c->took) {
         return lifted(ctx, ls, csr);
     }
@@ -1050,8 +2287,11 @@ static uint32_t edge_check_whole(int k, spu_context* ctx, uint8_t* ls, uint32_t 
     edge_keep_entry(ls);
     const uint32_t pc = lifted(ctx, ls, csr);
     int bad = (pc & 0x3FFFCu) != c->pc || memcmp(c->ls, ls, SPU_LS_SIZE) != 0;
-    static const int strict[] = { 0, 1, 3 };
-    for (int i = 0; i < 3 && !bad; i++) bad = memcmp(&c->gpr[strict[i]], &ctx->gpr[strict[i]], 16) != 0;
+    static const int strict[] = { 1, 3, 0 };
+    const int nstrict = (k == 4) ? 1 : (k == 5) ? 2 : 3; /* 0xD0A8 returns void (r3 dead, r0 untouched); 0xA798 r0 dead */
+    for (int i = 0; i < nstrict && !bad; i++) bad = memcmp(&c->gpr[strict[i]], &ctx->gpr[strict[i]], 16) != 0;
+    if (!bad && k == 4) bad = memcmp(&c->gpr[0], &ctx->gpr[0], 16) != 0;
+    if (!bad && k == 3) bad = memcmp(&c->gpr[75], &ctx->gpr[75], 5 * 16) != 0;
     if (!bad) bad = memcmp(&c->gpr[80], &ctx->gpr[80], 48 * 16) != 0;
     int vol = 0;
     if (!bad) vol = memcmp(&c->gpr[2], &ctx->gpr[2], 16) || memcmp(&c->gpr[4], &ctx->gpr[4], 76 * 16);
@@ -1087,6 +2327,48 @@ uint32_t inf2_spu_native_edge_0c7b8(spu_context* ctx, uint8_t* ls, uint32_t csr,
     if (!edge_ab()) return lifted(ctx, ls, csr);
     if (edge_idx(ctx->gpr, ls)) {
         if (s_stats) __atomic_fetch_add(&s_calls[2], 1, __ATOMIC_RELAXED);
+        ctx->pc = ctx->gpr[0]._u32[0] & 0x3FFFCu;
+        return (uint32_t)ctx->pc;
+    }
+    return lifted(ctx, ls, csr);
+}
+
+uint32_t inf2_spu_native_edge_0a3c8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    edge_nat_ensure_init();
+    if (!s_en_xform) return lifted(ctx, ls, csr);
+    if (SPR_UNLIKELY(s_mode == 2)) return edge_check_whole(3, ctx, ls, csr, lifted);
+    if (!edge_ab()) return lifted(ctx, ls, csr);
+    if (edge_xform(ctx->gpr, ls, csr)) {
+        if (s_stats) __atomic_fetch_add(&s_calls[3], 1, __ATOMIC_RELAXED);
+        ctx->pc = ctx->gpr[0]._u32[0] & 0x3FFFCu;
+        return (uint32_t)ctx->pc;
+    }
+    return lifted(ctx, ls, csr);
+}
+
+uint32_t inf2_spu_native_edge_0d0a8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    edge_nat_ensure_init();
+    if (!s_en_skin) return lifted(ctx, ls, csr);
+    if (SPR_UNLIKELY(s_mode == 2)) return edge_check_whole(4, ctx, ls, csr, lifted);
+    if (!edge_ab()) return lifted(ctx, ls, csr);
+    if (edge_skin(ctx->gpr, ls, csr)) {
+        if (s_stats) __atomic_fetch_add(&s_calls[4], 1, __ATOMIC_RELAXED);
+        ctx->pc = ctx->gpr[0]._u32[0] & 0x3FFFCu;
+        return (uint32_t)ctx->pc;
+    }
+    return lifted(ctx, ls, csr);
+}
+
+uint32_t inf2_spu_native_edge_0a798(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    edge_nat_ensure_init();
+    if (!s_en_cull) return lifted(ctx, ls, csr);
+    if (SPR_UNLIKELY(s_mode == 2)) return edge_check_whole(5, ctx, ls, csr, lifted);
+    if (!edge_ab()) return lifted(ctx, ls, csr);
+    if (edge_cull(ctx, ctx->gpr, ls, csr)) {
+        if (s_stats) __atomic_fetch_add(&s_calls[5], 1, __ATOMIC_RELAXED);
         ctx->pc = ctx->gpr[0]._u32[0] & 0x3FFFCu;
         return (uint32_t)ctx->pc;
     }
@@ -1156,12 +2438,15 @@ void inf2_edge_test_set_mode(int m)
 {
     edge_nat_ensure_init();
     s_mode = m;
-    s_en_dec = s_en_enc = s_en_idx = m != 0;
+    s_en_dec = s_en_enc = s_en_idx = s_en_xform = s_en_skin = s_en_cull = m != 0;
     s_stats = m == 2;
 }
 int inf2_edge_test_dec(u128* g, uint8_t* ls, uint32_t csr) { edge_nat_ensure_init(); return edge_dec(g, ls, csr); }
 int inf2_edge_test_enc(u128* g, uint8_t* ls, uint32_t csr) { edge_nat_ensure_init(); return edge_enc(g, ls, csr); }
 int inf2_edge_test_idx(u128* g, uint8_t* ls) { edge_nat_ensure_init(); return edge_idx(g, ls); }
+int inf2_edge_test_xform(u128* g, uint8_t* ls, uint32_t csr) { edge_nat_ensure_init(); return edge_xform(g, ls, csr); }
+int inf2_edge_test_skin(u128* g, uint8_t* ls, uint32_t csr) { edge_nat_ensure_init(); return edge_skin(g, ls, csr); }
+int inf2_edge_test_cull(spu_context* ctx, u128* g, uint8_t* ls, uint32_t csr) { edge_nat_ensure_init(); return edge_cull(ctx, g, ls, csr); }
 void inf2_edge_test_counts(unsigned long long* cmp, unsigned long long* bad, unsigned long long* vol, unsigned long long* fb)
 {
     for (int i = 0; i < 3; i++) { cmp[i] = s_cmp[i]; bad[i] = s_bad[i]; vol[i] = s_vol[i]; fb[i] = s_fb[i]; }
@@ -1178,6 +2463,18 @@ uint32_t inf2_spu_native_edge_099e8(spu_context* ctx, uint8_t* ls, uint32_t csr,
     return lifted(ctx, ls, csr, 0);
 }
 uint32_t inf2_spu_native_edge_0c7b8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    return lifted(ctx, ls, csr);
+}
+uint32_t inf2_spu_native_edge_0a3c8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    return lifted(ctx, ls, csr);
+}
+uint32_t inf2_spu_native_edge_0a798(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
+{
+    return lifted(ctx, ls, csr);
+}
+uint32_t inf2_spu_native_edge_0d0a8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_region_fn lifted)
 {
     return lifted(ctx, ls, csr);
 }

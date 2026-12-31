@@ -70,8 +70,9 @@ set(PS3RECOMP_RSX_VULKAN ON CACHE BOOL "" FORCE)
 # The NDK hardens every compile with a stack canary and fortified libc calls.
 # The lifted code is tens of thousands of generated functions that spill guest
 # state to the stack, so the canary is paid on most guest calls; the Mac build
-# has neither. (Same as the RE4 Wii Android recomp.)
-add_compile_options(-fno-stack-protector -U_FORTIFY_SOURCE)
+# has neither. -fno-plt avoids PLT stub indirection on external calls across
+# libmain.so. (Same as the RE4 Wii Android recomp.)
+add_compile_options(-fno-stack-protector -U_FORTIFY_SOURCE -fno-plt)
 
 # The port itself (../CMakeLists.txt), built as libmain.so under ANDROID.
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/.." port)

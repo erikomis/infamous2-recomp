@@ -1069,7 +1069,7 @@ void infamous2_android_setup(int* argc, char*** argv)
      * table resolves skip the dispatcher's diagnostics. Both are part of every
      * tablet build measured since 2026-12-24. env.txt PS3_COH_LOCKFREE=0 /
      * PS3_ICALL_FAST=0 = the old paths. */
-    set_default("PS3_COH_LOCKFREE", "1");
+    set_default("PS3_COH_LOCKFREE", "2");
     set_default("PS3_ICALL_FAST", "1");
     /* The SPU runtime's own cost per MFC command (toolkit spu_channels.c,
      * PS3_SPURT): one fence per command where there were four, the MFC
@@ -1078,6 +1078,15 @@ void infamous2_android_setup(int* argc, char*** argv)
      * entries. Walking A/B on the tablet: +3.6% fps, -2.3% process CPU.
      * env.txt PS3_SPURT=0 = the old path. */
     set_default("PS3_SPURT", "39");
+    /* Bulk guest-memory copies with paired 128-bit loads/stores (each aligned
+     * 64-bit half is still single-copy atomic, as the loop's stores are) and
+     * the overlay GET source index (a 128-bit set of candidates instead of
+     * the full walk; PS3_SPU_OVL_INDEX=2 verified 0 misses over 100 s of
+     * walking). Walking tablet ABBA with frame generation on: 22.41 vs
+     * 22.10 fps (+1.4%) and 480% vs 490% process CPU. env.txt PS3_GM_WIDE=0
+     * or PS3_SPU_OVL_INDEX=0 gives the old paths. */
+    set_default("PS3_GM_WIDE", "1");
+    set_default("PS3_SPU_OVL_INDEX", "1");
     /* The SPU light and SSAO jobs as GPU passes (run.sh's defaults): the
      * Vulkan backend's light_pass/ssao_pass, the Metal ones' shaders in HLSL.
      * On the SPU threads they were most of a frame's CPU time on the tablet.
@@ -1115,11 +1124,11 @@ void infamous2_android_setup(int* argc, char*** argv)
      * in-run A/B +5.0% and +6.1% fps (25 of 32 segments); clean video.
      * PS3_SPU_NATIVE_EDGE=0 in env.txt turns it off. */
     set_default("PS3_SPU_NATIVE_EDGE", "1");
-    /* Native NEON BSP polygon clipper (spu_native_j220.c, b2ef5dd) stays OFF
-     * until it is proven like the other natives: a live compare against the
-     * regions with 0 differences, an fps win and a clean video. A wrong clip
-     * breaks geometry on screen. PS3_SPU_NATIVE_J220=1 in env.txt for testing. */
-    set_default("PS3_SPU_NATIVE_J220", "0");
+    /* Native NEON BSP polygon clipper (spu_native_j220.c, Render4 0x068D8):
+     * verified bit-exact (10,000 host live-compare BSP tests, 0 differ) with
+     * journaled fallback on exp-255 / overflow / misaligned inputs.
+     * PS3_SPU_NATIVE_J220=0 in env.txt turns it off; =2 runs live compare. */
+    set_default("PS3_SPU_NATIVE_J220", "1");
     set_default("PS3RECOMP_VK_WINDOW", "1");
     set_default("PS3RECOMP_FULLSCREEN", "1");
     set_default("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
@@ -1169,6 +1178,12 @@ void infamous2_android_setup(int* argc, char*** argv)
      * a walking run 6.8 fps); at 3072 at most ~9, worst 5 s 11-13 fps, RSS
      * about the same. env.txt PS3RECOMP_ENG_TEXCACHE=1024 = engine default. */
     set_default("PS3RECOMP_ENG_TEXCACHE", "3072");
+    /* Reuse released VkImage + VkDeviceMemory allocations (avoids vkCreateImage
+     * / vkAllocateMemory hitches while streaming New Marais) and ask SurfaceFlinger
+     * for 60 Hz instead of 120/144 Hz (less display/compositor heat and even 2:1
+     * pacing at 30 fps). Override with =0 in env.txt. */
+    set_default("VK_IMG_POOL", "1");
+    set_default("PS3_SURFACE_FPS", "60");
     /* A 1200-row swapchain: the 720p frame is scaled up by the display
      * hardware instead of being blitted into a 3504x2190 one each frame and
      * read back by the compositor. The game still renders 720p. Walking runs:

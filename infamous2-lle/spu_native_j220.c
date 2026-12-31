@@ -11,7 +11,12 @@
  * FPSR overflow/invalid sticky bit, misaligned pointer, or runaway walk
  * undoes all stores cleanly and falls back to the lifted SPU region.
  *
- * Runtime switch: PS3_SPU_NATIVE_J220=0|1|stats (default 1).
+ * Runtime switches:
+ *   PS3_SPU_NATIVE_J220=0|1|2|stats   default 1 (infamous2_android.cpp overrides until proven).
+ *       2 = live compare: native runs on a copy of LS and GPRs, then the region runs on the
+ *       real state and its result stands. All 256 KB of LS, pc and r0/r1/r3/r80-r127 are
+ *       compared; mismatches are logged (first 8) and totals every 20000 calls and at exit.
+ *   PS3RECOMP_AB_PERIOD with PS3RECOMP_AB_SCOPE=new: in-run A/B of mode 1.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -22,6 +27,9 @@
 
 #if SPU_REGIONS_OK && defined(__aarch64__)
 #include <arm_neon.h>
+#ifndef INF2_J220_HOST_TEST
+#include "rsx_ab.h"                 /* PS3RECOMP_AB_PERIOD, PS3RECOMP_AB_SCOPE=new */
+#endif
 
 #define LSQ 0x3FFF0u
 
@@ -118,11 +126,8 @@ static inline NV j_canon(float32x4_t r)
 
 static inline void j_e255(J220B* b, NV v, int xyz_only)
 {
-    const NV em = splat(0x7F800000u);
-    const NV eq = vceqq_u32(vandq_u32(v, em), em);
-    uint32_t m = W(eq, 0) | W(eq, 1) | W(eq, 2);
-    if (!xyz_only) m |= W(eq, 3);
-    if (SPR_UNLIKELY(m != 0u)) b->bad = 1;
+    const NV s = xyz_only ? vsetq_lane_u32(0u, vshlq_n_u32(v, 1), 3) : vshlq_n_u32(v, 1);
+    if (SPR_UNLIKELY(vmaxvq_u32(s) >= 0xFF000000u)) b->bad = 1;
 }
 
 static inline int j_fgt0(NV x, NV y)
@@ -134,10 +139,7 @@ static inline NV j_vabs(NV x) { return vandq_u32(x, splat(0x7FFFFFFFu)); }
 
 static inline NV j_frest_fi(NV x)
 {
-    u128 a; vst1q_u32(a._u32, x);
-    const u128 e = spu_frest(a);
-    const u128 r = spu_fi(a, e);
-    return vld1q_u32(r._u32);
+    return spr_fi(x, spr_frest(x));
 }
 
 static inline uint32_t j_fix32(uint32_t x)
@@ -440,32 +442,53 @@ static __attribute__((noinline)) void j_bsp(J220B* b, const u128* g)
     }
 }
 
-static int s_j220_mode = -1;
-static unsigned long long s_j220_calls, s_j220_fb;
+static int s_j220_mode = -1;       /* 0 off, 1 on, 2 live compare */
+static int s_j220_stats = 0;
+static unsigned long long s_j220_calls, s_j220_fb, s_j220_cmp, s_j220_bad, s_j220_vol;
 static _Thread_local J220Journal* t_j220;
+
+typedef struct {
+    uint8_t ls[SPU_LS_SIZE];
+    u128    gpr[128];
+} J220Cmp;
+static _Thread_local J220Cmp* t_j220_cmp;
 
 static void j220_atexit(void)
 {
-    fprintf(stderr, "[j220 native] calls=%llu fallbacks=%llu\n", s_j220_calls, s_j220_fb);
+    if (s_j220_mode == 2)
+        fprintf(stderr, "[j220 native] compared %llu (%llu differ, %llu declined, %llu volatile-only)\n",
+                s_j220_cmp, s_j220_bad, s_j220_fb, s_j220_vol);
+    else
+        fprintf(stderr, "[j220 native] calls=%llu fallbacks=%llu\n", s_j220_calls, s_j220_fb);
 }
 
 static __attribute__((cold, noinline)) int j220_init(void)
 {
     const char* e = getenv("PS3_SPU_NATIVE_J220");
-    int m = 1;
+    int m = 1, st = 0;
     if (e && *e) {
         if (!strcmp(e, "0") || !strcmp(e, "off")) m = 0;
-        else if (!strcmp(e, "stats")) { m = 2; atexit(j220_atexit); }
+        else if (!strcmp(e, "2") || !strcmp(e, "check")) { m = 2; st = 1; }
+        else if (!strcmp(e, "stats")) { m = 1; st = 1; }
     }
+    s_j220_stats = st;
+    if (st) atexit(j220_atexit);
+    if (m == 2) fprintf(stderr, "[j220 native] live compare on (PS3_SPU_NATIVE_J220=2)\n");
     __atomic_store_n(&s_j220_mode, m, __ATOMIC_RELEASE);
     return m;
 }
 
-int inf2_spu_native_j220(spu_context* ctx, uint8_t* ls)
+static inline int j220_ab(void)
 {
-    int m = __atomic_load_n(&s_j220_mode, __ATOMIC_ACQUIRE);
-    if (SPR_UNLIKELY(m < 0)) m = j220_init();
-    if (!m) return 0;
+#ifndef INF2_J220_HOST_TEST
+    return rsx_ab_period() <= 0.0 || rsx_ab_new_on();
+#else
+    return 1;
+#endif
+}
+
+static int j220_run_into(const u128* gpr, uint8_t* ls)
+{
     if (SPR_UNLIKELY(!t_j220)) {
         t_j220 = (J220Journal*)calloc(1, sizeof *t_j220);
         if (!t_j220) return 0;
@@ -475,23 +498,76 @@ int inf2_spu_native_j220(spu_context* ctx, uint8_t* ls)
     __asm__ volatile("mrs %0, fpsr" : "=r"(fpsr0));
     uint64_t cleared = fpsr0 & ~0x5ull;   /* clear IOC (bit 0) and OFC (bit 2) */
     __asm__ volatile("msr fpsr, %0" :: "r"(cleared));
-    j_bsp(&b, ctx->gpr);
+    j_bsp(&b, gpr);
     __asm__ volatile("mrs %0, fpsr" : "=r"(fpsr1));
     if (fpsr1 & 0x5ull) b.bad = 1;
     if (b.bad) {
         j220_undo(t_j220, ls);
-        if (m == 2) __atomic_fetch_add(&s_j220_fb, 1, __ATOMIC_RELAXED);
+        if (s_j220_stats) __atomic_fetch_add(&s_j220_fb, 1, __ATOMIC_RELAXED);
         return 0;
     }
     j220_clear(t_j220);
-    if (m == 2) __atomic_fetch_add(&s_j220_calls, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
+int inf2_spu_native_j220(spu_context* ctx, uint8_t* ls)
+{
+    int m = __atomic_load_n(&s_j220_mode, __ATOMIC_ACQUIRE);
+    if (SPR_UNLIKELY(m < 0)) m = j220_init();
+    if (m != 1 || !j220_ab()) return 0;
+    if (!j220_run_into(ctx->gpr, ls)) return 0;
+    if (s_j220_stats) __atomic_fetch_add(&s_j220_calls, 1, __ATOMIC_RELAXED);
     return 1;
 }
 
 typedef uint32_t (*inf2_j220_region_fn)(spu_context* ctx, uint8_t* ls, uint32_t csr);
 
+static __attribute__((noinline)) uint32_t j220_live_compare(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_j220_region_fn lifted)
+{
+    if (SPR_UNLIKELY(!t_j220_cmp)) {
+        t_j220_cmp = (J220Cmp*)malloc(sizeof *t_j220_cmp);
+        if (!t_j220_cmp) return lifted(ctx, ls, csr);
+    }
+    J220Cmp* c = t_j220_cmp;
+    memcpy(c->ls, ls, SPU_LS_SIZE);
+    memcpy(c->gpr, ctx->gpr, sizeof c->gpr);
+    if (!j220_run_into(c->gpr, c->ls)) return lifted(ctx, ls, csr);
+    const uint32_t want_pc = c->gpr[0]._u32[0] & 0x3FFFCu;
+    const uint32_t pc = lifted(ctx, ls, csr);
+    int bad = (pc & 0x3FFFCu) != want_pc || memcmp(c->ls, ls, SPU_LS_SIZE) != 0;
+    /* 0x68D8 returns void and does not restore r0 into ctx->gpr[0] (r0 is scratch after bi $lr) */
+    if (!bad) bad = memcmp(&c->gpr[1], &ctx->gpr[1], 16) != 0;
+    if (!bad) bad = memcmp(&c->gpr[80], &ctx->gpr[80], 48 * 16) != 0;
+    int vol = 0;
+    if (!bad) vol = memcmp(&c->gpr[0], &ctx->gpr[0], 16) || memcmp(&c->gpr[2], &ctx->gpr[2], 78 * 16);
+    const unsigned long long n = __atomic_add_fetch(&s_j220_cmp, 1, __ATOMIC_RELAXED);
+    if (vol) __atomic_fetch_add(&s_j220_vol, 1, __ATOMIC_RELAXED);
+    if (SPR_UNLIKELY(bad)) {
+        const unsigned long long nb = __atomic_add_fetch(&s_j220_bad, 1, __ATOMIC_RELAXED);
+        if (nb <= 8) {
+            spr_csr(csr);
+            uint32_t first_ls = 0xFFFFFFFFu, nls = 0;
+            for (uint32_t a = 0; a < SPU_LS_SIZE; a += 16)
+                if (memcmp(c->ls + a, ls + a, 16)) { if (first_ls == 0xFFFFFFFFu) first_ls = a; nls++; }
+            fprintf(stderr, "[j220 native] MISMATCH #%llu (call %llu): pc got=0x%05X want=0x%05X ls_diff_q=%u first=0x%05X r3=0x%08X r4=0x%08X\n",
+                    nb, n, want_pc, pc & 0x3FFFCu, nls, first_ls, c->gpr[3]._u32[0], c->gpr[4]._u32[0]);
+            spr_csr(SPR_CSR_RZ);
+        }
+    }
+    if (n % 20000ull == 0ull) {
+        spr_csr(csr);
+        j220_atexit();
+        spr_csr(SPR_CSR_RZ);
+    }
+    return pc;
+}
+
 uint32_t inf2_spu_native_j220_068d8(spu_context* ctx, uint8_t* ls, uint32_t csr, inf2_j220_region_fn lifted)
 {
+    int m = __atomic_load_n(&s_j220_mode, __ATOMIC_ACQUIRE);
+    if (SPR_UNLIKELY(m < 0)) m = j220_init();
+    if (!m) return lifted(ctx, ls, csr);
+    if (SPR_UNLIKELY(m == 2)) return j220_live_compare(ctx, ls, csr, lifted);
     if (inf2_spu_native_j220(ctx, ls)) {
         ctx->pc = ctx->gpr[0]._u32[0] & 0x3FFFCu;
         return (uint32_t)ctx->pc;

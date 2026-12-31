@@ -475,6 +475,9 @@ static bool alloc_guest_vm(void)
      * only where the title touches it (the Resistance port's arena). */
     void* p = mmap(NULL, 0xE0000000u, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+#ifdef MADV_HUGEPAGE
+    if (p != MAP_FAILED) madvise(p, 0xE0000000u, MADV_HUGEPAGE);
+#endif
     vm_base = (p == MAP_FAILED) ? nullptr : (uint8_t*)p;
 #else
     vm_base = (uint8_t*)calloc(1, 0xE0000000u);

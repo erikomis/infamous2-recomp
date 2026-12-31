@@ -38,7 +38,7 @@ JOBS=${BUILD_JOBS:-4}
 TARGET=${BUILD_TARGET:-Infamous2Recomp}
 SRC=${INFAMOUS2_ANDROID_SRC:-$HOME/Library/Application Support/infamous2-recomp/deps/android/src}
 PY=${PY:-$(command -v python3.12 || command -v python3)}
-FLAGS=${INFAMOUS2_ANDROID_FLAGS:--march=armv8.2-a -mtune=cortex-x4 -DPPU_TRAMP_CTX -DPPU_DSO_LOCAL}
+FLAGS=${INFAMOUS2_ANDROID_FLAGS:--march=armv8.4-a+fp16+dotprod -mtune=cortex-x4 -DPPU_TRAMP_CTX -DPPU_DSO_LOCAL -DPPU_SLOW_PRESERVE=2 -DPPU_MG_KNOBS_DIAG}
 SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/homebrew/share/android-commandlinetools}}
 
 refuse() { print -u2 "android build: REFUSED: $*"; exit 2; }
@@ -94,10 +94,10 @@ if [ ! -f "$ABUILD/build.ninja" ] || [ "$1" = "--configure" ]; then
     [ "$1" = "--configure" ] && exit 0
 fi
 
-# A build directory configured before the lifted sources kept the trampoline
-# in the context: the runtime and the lifted code must agree on it.
-if ! grep -q '^CMAKE_CXX_FLAGS:.*-DPPU_TRAMP_CTX' "$ABUILD/CMakeCache.txt" \
-   || ! grep -q '^CMAKE_C_FLAGS:.*-DPPU_TRAMP_CTX' "$ABUILD/CMakeCache.txt"; then
+# Reconfigure when the cached flags do not match the current build flags
+# (e.g. after enabling PPU_TRAMP_CTX, PPU_SLOW_PRESERVE, PPU_MG_KNOBS_DIAG or a newer -march).
+if ! grep -q '^CMAKE_CXX_FLAGS:.*-DPPU_SLOW_PRESERVE=2' "$ABUILD/CMakeCache.txt" \
+   || ! grep -q '^CMAKE_C_FLAGS:.*-DPPU_MG_KNOBS_DIAG' "$ABUILD/CMakeCache.txt"; then
     echo "android build: reconfiguring $ABUILD with $FLAGS"
     cmake -S "$here" -B "$ABUILD" "-DCMAKE_C_FLAGS=$FLAGS" "-DCMAKE_CXX_FLAGS=$FLAGS" -DPORT_CV_SKIP_IDLE_SIGNAL=ON \
         > "$ABUILD/configure.log" 2>&1 || { tail -30 "$ABUILD/configure.log"; exit 1; }

@@ -18,6 +18,8 @@
 
 u128 spu_rdch(spu_context* ctx, uint32_t channel);
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
+void spu_wrch_mfc_cmd(spu_context* ctx, uint32_t v);
+extern volatile unsigned g_spurt_on;
 
 #ifdef SPU_APPROX_FLOAT
 #error "the natives keep the SPU's exact float results: do not build them with SPU_APPROX_FLOAT"
@@ -42,7 +44,11 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
  * the native reads ranges up to 1 MB, so it asks page by page. */
 static inline int spu_native_ea_ok(uint32_t ea, uint32_t size)
 {
-    if (ea < 0x10000u || size == 0 || (uint64_t)ea + size > (uint64_t)VM_TOTAL_SIZE) return 0;
+    if (__builtin_expect(ea < 0x10000u || size == 0 || (uint64_t)ea + size > (uint64_t)VM_TOTAL_SIZE, 0)) return 0;
+    /* Fast path: mfc_ea_range_committed already tests both first and last 64 KB pages,
+     * which covers 100% of touched pages whenever size <= 65536 (99.9%+ of calls). */
+    if (__builtin_expect(size <= 65536u, 1))
+        return mfc_ea_range_committed(ea, size);
     const uint64_t end = (uint64_t)ea + size;
     for (uint64_t a = ea; a < end; ) {
         const uint64_t next = (a | 0xFFFFull) + 1;
@@ -54,9 +60,13 @@ static inline int spu_native_ea_ok(uint32_t ea, uint32_t size)
 }
 static inline void inf2_nat_cmd(spu_context* ctx, uint32_t line, uint32_t cmd)
 {
-    u128 v; memset(&v, 0, sizeof v); v._u32[0] = cmd;
     ctx->mfc_lsa = 0x80; ctx->mfc_eal = line; ctx->mfc_size = 128;
-    spu_wrch(ctx, MFC_Cmd, v);
+    if (__builtin_expect((g_spurt_on & 32u) != 0u, 1)) {
+        spu_wrch_mfc_cmd(ctx, cmd);
+    } else {
+        u128 v; memset(&v, 0, sizeof v); v._u32[0] = cmd;
+        spu_wrch(ctx, MFC_Cmd, v);
+    }
 }
 static inline uint32_t spu_native_atomic_add32(spu_context* ctx, uint32_t ea, uint32_t v)
 {

@@ -66,10 +66,58 @@
 #include <stddef.h>
 #include <time.h>
 
-#include "spu_context.h"
-#include "spu_helpers.h"
-#include "inf2_native_compat.h"   /* inf2: was native_float.h, spu_jobrec.h */   /* spu_fm, spu_fma ... = the *_lean forms (PS3_NATIVE_FLOAT_LEAN=0: the reference forms) */
+#include "spu_region.h"
+#pragma push_macro("spu_wrch")
+#undef spu_wrch
+#include "inf2_native_compat.h"   /* inf2: was native_float.h, spu_jobrec.h */
+#pragma pop_macro("spu_wrch")
 #include "spu_dma.h"
+
+#if SPU_REGIONS_OK && defined(__aarch64__)
+#include <arm_neon.h>
+static inline __attribute__((unused)) void j204_unused(void) { (void)spu_regions_const_changed; (void)spu_regions_init; }
+/* Fast bit-exact AArch64 NEON float32 under SPR_CSR_RZ (replaces f64 widen/narrow *_lean helpers) */
+static inline u128 j204_fa(u128 a, u128 b)          { return spr_u(spr_canon(spr_r_fa(spr_v(a), spr_v(b)))); }
+static inline u128 j204_fs(u128 a, u128 b)          { return spr_u(spr_canon(spr_r_fs(spr_v(a), spr_v(b)))); }
+static inline u128 j204_fm(u128 a, u128 b)          { return spr_u(spr_canon(spr_r_fm(spr_v(a), spr_v(b)))); }
+static inline u128 j204_fma(u128 a, u128 b, u128 c) { return spr_u(spr_canon(spr_r_fma(spr_v(a), spr_v(b), spr_v(c)))); }
+static inline u128 j204_fms(u128 a, u128 b, u128 c) { return spr_u(spr_canon(spr_r_fms(spr_v(a), spr_v(b), spr_v(c)))); }
+static inline u128 j204_fnms(u128 a, u128 b, u128 c){ return spr_u(spr_canon(spr_r_fnms(spr_v(a), spr_v(b), spr_v(c)))); }
+static inline u128 j204_fcgt(u128 a, u128 b)        { return spr_u(spr_r_fcgt(spr_v(a), spr_v(b))); }
+static inline u128 j204_fceq(u128 a, u128 b)        { return spr_u(spr_r_fceq(spr_v(a), spr_v(b))); }
+static inline u128 j204_fcmgt(u128 a, u128 b)       { return spr_u(spr_r_fcmgt(spr_v(a), spr_v(b))); }
+static inline u128 j204_frest(u128 a)               { return spr_u(spr_frest(spr_v(a))); }
+static inline u128 j204_frsqest(u128 a)             { return spr_u(spr_frsqest(spr_v(a))); }
+static inline u128 j204_fi(u128 a, u128 b)          { return spr_u(spr_fi(spr_v(a), spr_v(b))); }
+#undef spu_fa
+#undef spu_fs
+#undef spu_fm
+#undef spu_fma
+#undef spu_fms
+#undef spu_fnms
+#undef spu_fcgt
+#undef spu_fceq
+#undef spu_fcmgt
+#undef spu_frest
+#undef spu_frsqest
+#undef spu_fi
+#undef spu_csflt
+#undef spu_cuflt
+#define spu_fa      j204_fa
+#define spu_fs      j204_fs
+#define spu_fm      j204_fm
+#define spu_fma     j204_fma
+#define spu_fms     j204_fms
+#define spu_fnms    j204_fnms
+#define spu_fcgt    j204_fcgt
+#define spu_fceq    j204_fceq
+#define spu_fcmgt   j204_fcmgt
+#define spu_frest   j204_frest
+#define spu_frsqest j204_frsqest
+#define spu_fi      j204_fi
+#define spu_csflt(a, k) spr_u(spr_csflt(spr_v(a), (k)))
+#define spu_cuflt(a, k) spr_u(spr_cuflt(spr_v(a), (k)))
+#endif
 #ifdef IN
 #undef IN
 #endif
@@ -90,7 +138,13 @@ static inline int16_t S16(const uint8_t* p) { return (int16_t)R16(p); }
 static inline void P32(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
 static inline void P16(uint8_t* p, uint32_t v) { p[0] = v >> 8; p[1] = v; }
 static inline u128 V4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { u128 v; v._u32[0] = a; v._u32[1] = b; v._u32[2] = c; v._u32[3] = d; return v; }
-static inline u128 LQ(const uint8_t* p) { return V4(R32(p), R32(p + 4), R32(p + 8), R32(p + 12)); }
+static inline u128 LQ(const uint8_t* p) {
+#if defined(__aarch64__)
+    u128 r; vst1q_u32(r._u32, vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p)))); return r;
+#else
+    return V4(R32(p), R32(p + 4), R32(p + 8), R32(p + 12));
+#endif
+}
 static inline u128 SPL(u128 v, int i) { return V4(v._u32[i], v._u32[i], v._u32[i], v._u32[i]); }
 static inline u128 SPLW(uint32_t x) { return V4(x, x, x, x); }
 
@@ -1107,8 +1161,9 @@ static int s_mode = -1, s_dbg, s_break;
 static int s_live;       /* inf2: J204_LIVE=1 takes the jobs that need the committing build (default: left to the lifted job) */
 static int s_stats_on;   /* (deck) J204_STATS set: the native's own cycles too */
 
-int inf2_spu_native_j204(spu_context* ctx)
+int inf2_spu_native_j204(spu_context* ctx, uint32_t csr)
 {
+    (void)csr;
     if (__builtin_expect(s_mode < 0, 0)) {
         const char* e = getenv("PS3RECOMP_NATIVE_J204");
         s_mode = e ? atoi(e) : INF2_J204_DEFAULT;
@@ -1219,8 +1274,14 @@ int inf2_spu_native_j204(spu_context* ctx)
         const int32_t si = (int32_t)ctx->image_id;
         const uint32_t r0 = ctx->gpr[0]._u32[0];
         t_bypass = 1;
+#if SPU_REGIONS_OK
+        spr_csr(csr);
+#endif
         ctx->host_depth++; fn(ctx); spu_drain_call(ctx, r0); ctx->host_depth--;
         spu_img_restore(ctx, si);
+#if SPU_REGIONS_OK
+        spr_csr(SPR_CSR_RZ);
+#endif
         t_bypass = 0;
         const int bad = j204_compare(j, ctx, ctx->ls + out);
         s_cmp++;

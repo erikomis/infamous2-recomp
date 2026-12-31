@@ -52,6 +52,9 @@ typedef uint32_t (*ps3_edge_region_fn)(spu_context* ctx, uint8_t* ls, uint32_t c
 typedef void (*ps3_edge_lifted_fn)(spu_context* ctx);
 uint32_t ps3_spu_hle_edge(spu_context* ctx, uint8_t* ls, uint32_t csr, ps3_edge_region_fn region,
                           ps3_edge_lifted_fn lifted, int stage, uint64_t live_lo, uint64_t live_hi);
+uint32_t inf2_spu_native_edge_0a3c8(spu_context* ctx, uint8_t* ls, uint32_t csr, ps3_edge_region_fn lifted);
+uint32_t inf2_spu_native_edge_0a798(spu_context* ctx, uint8_t* ls, uint32_t csr, ps3_edge_region_fn lifted);
+uint32_t inf2_spu_native_edge_0d0a8(spu_context* ctx, uint8_t* ls, uint32_t csr, ps3_edge_region_fn lifted);
 
 #if SPU_REGIONS_OK
 
@@ -201,6 +204,9 @@ uint32_t ps3_spu_hle_edge(spu_context* ctx, uint8_t* ls, uint32_t csr, ps3_edge_
         }
         if (m & EM_CHECK) return edge_check(ctx, ls, csr, region, lifted, stage, live_lo, live_hi);
     }
+    if (stage == 0) return inf2_spu_native_edge_0d0a8(ctx, ls, csr, region);
+    if (stage == 1) return inf2_spu_native_edge_0a798(ctx, ls, csr, region);
+    if (stage == 2) return inf2_spu_native_edge_0a3c8(ctx, ls, csr, region);
     return region(ctx, ls, csr);
 }
 
