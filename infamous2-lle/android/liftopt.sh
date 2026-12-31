@@ -27,6 +27,12 @@
 # apply and after revert. .liftopt_applied in the port directory marks a tree
 # this script transformed; the Mac configure refuses to run while it is there.
 #
+# mtimes (tools/liftopt/mtime_keep.py): apply and revert rewrite every file,
+# which used to make ninja recompile all ~120 lifted TUs on every build. A
+# transformed file whose text equals the last apply's gets that apply's mtime
+# back, and revert gives the plain files the mtimes they had before apply, so
+# only what really changed is recompiled. LIFTOPT_KEEP_MTIME=0 turns it off.
+#
 #   PS3RECOMP_DIR   the toolkit (gen_spuopt.py reads its spu_helpers.h)
 #   PY              python3 (3.10+)
 export PATH=/opt/homebrew/bin:$PATH
@@ -74,6 +80,8 @@ check) sum ;;
 apply)
   transformed && { print -u2 "liftopt: $R is already transformed"; exit 1; }
   before=$(sum)
+  keep=${LIFTOPT_KEEP_MTIME:-1}
+  [ "$keep" = 1 ] && { "$PY" -I "$T/mtime_keep.py" save-plain "$R" || keep=0; }
   for ((i = 1; i <= ${#steps}; i++)); do
     if ! run $steps[i] apply; then
       print -u2 "liftopt: $steps[i] failed: taking the earlier passes out again"
@@ -81,6 +89,7 @@ apply)
     fi
   done
   echo $before > $MARK
+  [ "$keep" = 1 ] && { "$PY" -I "$T/mtime_keep.py" keep-applied "$R" || print -u2 "liftopt: mtime_keep failed (mtimes are new: a full recompile)"; }
   echo "liftopt: applied" ;;
 revert)
   transformed || [ -f $MARK ] || { echo "liftopt: nothing to revert"; exit 0; }
@@ -88,6 +97,7 @@ revert)
   if [ -f $MARK ]; then
     [ "$(cat $MARK)" = "$(sum)" ] || { print -u2 "liftopt: the sources are NOT what they were before apply (md5 differs): lift again"; exit 1; }
     rm -f $MARK
+    [ "${LIFTOPT_KEEP_MTIME:-1}" = 1 ] && { "$PY" -I "$T/mtime_keep.py" restore-plain "$R" || print -u2 "liftopt: mtime_keep restore failed (plain mtimes are new)"; }
   fi
   echo "liftopt: reverted" ;;
 *) print -u2 "usage: liftopt.sh apply|revert|status|check [infamous2-lle dir]"; exit 2 ;;
