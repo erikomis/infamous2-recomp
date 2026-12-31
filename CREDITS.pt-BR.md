@@ -63,9 +63,20 @@ Diffs originais em `infamous2-lle/patches/upstream-prs/`.
   geometria Edge em AArch64 NEON (`infamous2-lle/spu_native_edge.c`, adaptado de `work/port/edge_kernels_native.c`).
   Nosso: o port para NEON, o endurecimento dos limites, a comparação ao vivo (`PS3_SPU_NATIVE_EDGE=2`) e
   `infamous2-lle/tests/edge_native`.
+- [s7oth/new-marais-recomp-android](https://github.com/s7oth/new-marais-recomp-android) (MIT) e
+  [SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port) (MIT): a mistura de poses do
+  job de animação (0x16320) em C nativo (`infamous2-lle/spu_native_j218.c`): a fórmula do
+  `natives/spu/job218_native.c` do new-marais, translação e escala por osso como estão na memória do
+  `natives/spu/native_218.c` do SamiEnazi. Nosso: a forma NEON com as primitivas das regiões, o endurecimento e a checagem ao vivo.
 
 ## Ferramentas
 
+- [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) — geração de quadros para
+  GPUs de celular, copyright 2026 hy300leosquizz e os contribuidores do
+  ZeroFG. Versão 1.3.0 (commit ae5de97), copiada sem alterações em
+  `third_party/zerofg` do toolkit e usada sob Apache-2.0 (o ZeroFG é
+  Apache-2.0 OR GPL-2.0-or-later). Opcional em tempo de execução
+  (`PS3_FRAMEGEN`).
 - [RPCS3](https://github.com/RPCS3/rpcs3) — descriptografia do EBOOT e do
   firmware do próprio jogador (`rpcs3 --decrypt`), e referência de
   comportamento do toolkit. O `Loader/PUP.cpp` e o `Crypto/unself.cpp`

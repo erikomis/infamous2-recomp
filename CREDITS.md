@@ -62,9 +62,19 @@ Original diffs in `infamous2-lle/patches/upstream-prs/`.
   job's vertex decompression (0x4448), output-format-1 compression (0x99E8) and index decompression (0xC7B8)
   in AArch64 NEON (`infamous2-lle/spu_native_edge.c`, adapted from `work/port/edge_kernels_native.c`). Ours:
   the NEON port, the bounds hardening, the live compare (`PS3_SPU_NATIVE_EDGE=2`) and `infamous2-lle/tests/edge_native`.
+- [s7oth/new-marais-recomp-android](https://github.com/s7oth/new-marais-recomp-android) (MIT) and
+  [SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port) (MIT): the animation job's pose
+  blend (0x16320) as host C (`infamous2-lle/spu_native_j218.c`): the formula from new-marais'
+  `natives/spu/job218_native.c`, translation and scale per bone as they lie from SamiEnazi's
+  `natives/spu/native_218.c`. Ours: the regions'-primitives NEON form, the hardening and the live check.
 
 ## Tools
 
+- [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) — frame generation for mobile
+  GPUs, copyright 2026 hy300leosquizz and the ZeroFG contributors. Version
+  1.3.0 (commit ae5de97), vendored unmodified in the toolkit's
+  `third_party/zerofg` and used under Apache-2.0 (ZeroFG is Apache-2.0 OR
+  GPL-2.0-or-later). Opt-in at run time (`PS3_FRAMEGEN`).
 - [RPCS3](https://github.com/RPCS3/rpcs3) — decryption of the player's own
   EBOOT and firmware (`rpcs3 --decrypt`), and the toolkit's behavior
   reference. Its `Loader/PUP.cpp` and `Crypto/unself.cpp` (SCEDecrypter)

@@ -85,6 +85,11 @@ NATIVE = {
                  (0x5A98, 0x6B00, "21f98c87393dfe242d86cbc9560895bb8ed3cfb0")),
         "funcs": {0x068D8: "inf2_spu_native_j220_068d8"},
     },
+    # the animation job's pose blend (spu_native_j218.c, region code): written from this function
+    "jobmod_ab654d30fd90_efe70": {
+        "code": ((0x16320, 0x16A30, "e7aa49def7e10490eba693c9e02e2accfc110f36"),),
+        "funcs": {0x16320: "inf2_spu_native_j218_16320"},
+    },
 }
 NATIVE_BASE = 0x4000            # lift_jobmods.BASE
 

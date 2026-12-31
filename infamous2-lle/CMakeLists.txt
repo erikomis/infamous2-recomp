@@ -377,8 +377,10 @@ if(PORT_ENABLE_SPU)
         # whose host code (spu_native_j204.c) is not region code: the hook switches the float mode around it.
         # spu_native_j210.c: the visibility job's culling-tree walker (jobmod_867e5d2348b3, 0x4358), region code
         # (from SamiEnazi/infamous2-port, MIT). PS3RECOMP_NATIVE_J210=0|1|2 (2: live check against the region).
-        target_sources(${PROJECT_NAME} PRIVATE spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c spu_native_j220.c)
-        set_source_files_properties(spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c spu_native_j220.c PROPERTIES
+        # spu_native_j218.c: the animation job's pose blend (jobmod_ab654d30fd90, 0x16320), region code too.
+        # PS3RECOMP_NATIVE_J218=0|1|2|3 (off by default; 2: live check against the region).
+        target_sources(${PROJECT_NAME} PRIVATE spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c spu_native_j220.c spu_native_j218.c)
+        set_source_files_properties(spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c spu_native_j220.c spu_native_j218.c PROPERTIES
             INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
             COMPILE_OPTIONS "-O3;-frounding-math;-ffp-contract=off;-fomit-frame-pointer;-fno-unwind-tables;-fno-asynchronous-unwind-tables;-fno-math-errno;-fno-trapping-math")
         if(PORT_SPU_REGIONS AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$|^armv8")
@@ -386,7 +388,7 @@ if(PORT_ENABLE_SPU)
             if(PORT_SPU_QBYI_EXT)
                 list(APPEND _region_defs SPU_QBYI_EXT)
             endif()
-            set_property(SOURCE ${SPU_REGION_SOURCES} spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c spu_native_j220.c APPEND PROPERTY COMPILE_DEFINITIONS ${_region_defs})
+            set_property(SOURCE ${SPU_REGION_SOURCES} spu_hle_cull.c spu_native_hook.c spu_native_j210.c spu_native_edge.c spu_native_j220.c spu_native_j218.c APPEND PROPERTY COMPILE_DEFINITIONS ${_region_defs})
             # spu_native_j204.c + inf2_native_compat.h: the render-list builder as region code under
             # SPR_CSR_RZ (bit-exact AArch64 NEON float32 + spr_r_* guards, zero FPCR switches per job).
             target_sources(${PROJECT_NAME} PRIVATE spu_native_j204.c)

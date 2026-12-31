@@ -424,8 +424,19 @@ void adpf_init_locked()
  *   INFAMOUS2_SPU_CPUS=<set>        the SPU threads ("spu N", N in start order)
  *   INFAMOUS2_PPU_CPUS=<set>        the other guest PPU threads that join ADPF
  *                                   (priority < 1500: SPURS handler, kicker, ...)
- *   INFAMOUS2_AUDIO_SPU=<n>         the n-th SPU thread to start is the audio one...
+ *   INFAMOUS2_AUDIO_SPU=<n>         the n-th SPU thread to start is the audio one
+ *                                   (start order: racy, the groups start at once)...
+ *   INFAMOUS2_AUDIO_SPU=<groups>    ...or the SPU threads of these thread groups,
+ *                                   known by the group (toolkit hook
+ *                                   ps3_android_spu_thread_group, on the thread
+ *                                   itself as it starts): a comma list of
+ *                                   wwise (the audio middleware's own SPURS:
+ *                                   a one-thread "CellSpursKernelGroup" at
+ *                                   priority 255, group 0x1001 in inFAMOUS 2),
+ *                                   bink (RAD's "RADG*" group: Bink audio),
+ *                                   0x<id> (a group id), p<prio>, or a name
  *   INFAMOUS2_AUDIO_SPU_CPUS=<set>  ...and runs here (default with AUDIO_SPU: slow)
+ *   INFAMOUS2_AUDIO_SPU_NICE=<n>    its nice (default: INFAMOUS2_SPU_NICE's)
  *   INFAMOUS2_REST_CPUS=<set>       every other thread (default: all but prime)
  * Any *_CPUS knob turns placement on; the RSX, present, SPU and PPU threads
  * follow REST unless their own knob is set; INFAMOUS2_THREAD_PLACE=0 keeps it
@@ -470,6 +481,12 @@ long s_pl_hi = 0, s_pl_lo = 0;
 cpu_set_t s_pl_main, s_pl_rsx, s_pl_present, s_pl_spu, s_pl_audio_cpus, s_pl_ppu, s_pl_rest, s_pl_slow;
 bool s_pl_have_rsx, s_pl_have_present, s_pl_have_spu, s_pl_have_ppu;
 int s_pl_audio_spu = -1;
+/* INFAMOUS2_AUDIO_SPU=<groups> (above): what names an audio SPU thread group. */
+bool s_pl_aud_groups = false, s_pl_aud_wwise = false, s_pl_aud_bink = false;
+constexpr int kPlAudTerms = 8;
+uint32_t s_pl_aud_ids[kPlAudTerms]; int s_pl_aud_nids = 0;
+int32_t s_pl_aud_prios[kPlAudTerms]; int s_pl_aud_nprios = 0;
+char s_pl_aud_names[kPlAudTerms][32]; int s_pl_aud_nnames = 0;
 
 std::mutex s_pl_mu;
 PlaceThread s_pl_threads[kPlaceMaxThreads];
@@ -646,6 +663,70 @@ void pl_note_thread(int tid)
     }
     prctl(PR_SET_NAME, name, 0, 0, 0);
     if (kind == PK_SPU || kind == PK_AUDIO_SPU) pl_nice_self("INFAMOUS2_SPU_NICE");
+    pl_place(tid, kind, index);
+}
+
+/* INFAMOUS2_AUDIO_SPU=<groups>: "wwise,bink", "0x1001", "p255", "RADG5". */
+void pl_parse_audio_groups(const char* a)
+{
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s", a);
+    for (char* save = nullptr, *t = strtok_r(buf, ",", &save); t; t = strtok_r(nullptr, ",", &save)) {
+        while (*t == ' ') t++;
+        if (!*t) continue;
+        if (!strcmp(t, "wwise")) s_pl_aud_wwise = true;
+        else if (!strcmp(t, "bink")) s_pl_aud_bink = true;
+        else if (t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) {
+            if (s_pl_aud_nids < kPlAudTerms) s_pl_aud_ids[s_pl_aud_nids++] = (uint32_t)strtoul(t, nullptr, 16);
+        } else if (t[0] == 'p' && t[1] >= '0' && t[1] <= '9') {
+            if (s_pl_aud_nprios < kPlAudTerms) s_pl_aud_prios[s_pl_aud_nprios++] = (int32_t)atoi(t + 1);
+        } else if (s_pl_aud_nnames < kPlAudTerms) {
+            snprintf(s_pl_aud_names[s_pl_aud_nnames++], sizeof s_pl_aud_names[0], "%s", t);
+        }
+    }
+    s_pl_aud_groups = s_pl_aud_wwise || s_pl_aud_bink || s_pl_aud_nids || s_pl_aud_nprios || s_pl_aud_nnames;
+    fprintf(stderr, "[android] thread placement: INFAMOUS2_AUDIO_SPU=%s -> by thread group%s%s (%d ids, %d prios, %d names)%s\n",
+            a, s_pl_aud_wwise ? ", wwise" : "", s_pl_aud_bink ? ", bink" : "", s_pl_aud_nids, s_pl_aud_nprios,
+            s_pl_aud_nnames, s_pl_aud_groups ? "" : ": nothing understood, ignored");
+}
+
+bool pl_audio_group(uint32_t gid, uint32_t nthreads, int32_t prio, const char* name)
+{
+    if (!s_pl_aud_groups) return false;
+    if (!name) name = "";
+    if (s_pl_aud_wwise && nthreads == 1 && prio == 255 && !strcmp(name, "CellSpursKernelGroup")) return true;
+    if (s_pl_aud_bink && !strncmp(name, "RADG", 4)) return true;
+    for (int i = 0; i < s_pl_aud_nids; i++) if (s_pl_aud_ids[i] == gid) return true;
+    for (int i = 0; i < s_pl_aud_nprios; i++) if (s_pl_aud_prios[i] == prio) return true;
+    for (int i = 0; i < s_pl_aud_nnames; i++) if (!strcmp(s_pl_aud_names[i], name)) return true;
+    return false;
+}
+
+/* The toolkit's ps3_android_spu_thread_group (below), on the SPU thread as it
+ * starts and before it joins ADPF: an SPU thread known by its group, so
+ * neither the start order nor the other threads that announce themselves
+ * change which one is the audio one. */
+void pl_note_spu_group(uint32_t gid, uint32_t gindex, uint32_t nthreads, int32_t prio, const char* gname)
+{
+    if (!s_pl_hooks) return;
+    const int tid = pl_gettid();
+    int index;
+    PlaceKind kind;
+    char name[16];
+    {
+        std::lock_guard<std::mutex> lk(s_pl_mu);
+        index = s_pl_spu_seq++;
+        kind = (s_pl_aud_groups ? pl_audio_group(gid, nthreads, prio, gname) : index == s_pl_audio_spu)
+             ? PK_AUDIO_SPU : PK_SPU;
+        pl_remember_locked(tid, kind, index);
+    }
+    snprintf(name, sizeof name, "spu %d", index);
+    prctl(PR_SET_NAME, name, 0, 0, 0);
+    fprintf(stderr, "[android] spu thread: %d 'spu %d' = group 0x%X slot %u (%.31s, %u thread%s, prio %d)%s\n",
+            tid, index, gid, gindex, gname ? gname : "", nthreads, nthreads == 1 ? "" : "s", (int)prio,
+            kind == PK_AUDIO_SPU ? " <- audio spu" : "");
+    if (kind == PK_AUDIO_SPU && getenv("INFAMOUS2_AUDIO_SPU_NICE")) pl_nice_self("INFAMOUS2_AUDIO_SPU_NICE");
+    else pl_nice_self("INFAMOUS2_SPU_NICE");
     pl_place(tid, kind, index);
 }
 
@@ -851,10 +932,17 @@ void place_init()
             s_pl_have_spu = pl_parse_set("INFAMOUS2_SPU_CPUS", &s_pl_spu);
             s_pl_have_ppu = pl_parse_set("INFAMOUS2_PPU_CPUS", &s_pl_ppu);
             pl_parse_set("INFAMOUS2_REST_CPUS", &s_pl_rest);
-            if (const char* a = getenv("INFAMOUS2_AUDIO_SPU"); a && *a >= '0' && *a <= '9') {
+            if (const char* a = getenv("INFAMOUS2_AUDIO_SPU"); a && *a >= '0' && *a <= '9' &&
+                                                                   !(a[0] == '0' && (a[1] == 'x' || a[1] == 'X'))) {
                 s_pl_audio_spu = atoi(a);
                 s_pl_audio_cpus = s_pl_slow;
                 pl_parse_set("INFAMOUS2_AUDIO_SPU_CPUS", &s_pl_audio_cpus);
+            } else if (a && *a) {
+                pl_parse_audio_groups(a);
+                if (s_pl_aud_groups) {
+                    s_pl_audio_cpus = s_pl_slow;
+                    pl_parse_set("INFAMOUS2_AUDIO_SPU_CPUS", &s_pl_audio_cpus);
+                }
             }
             s_pl_place = true;
             /* The line to look for in game-last.log: what each class got. */
@@ -867,7 +955,7 @@ void place_init()
                     pl_cpus_str(pl_set_for(PK_PRESENT, false), pr, sizeof pr), s_pl_have_present ? "" : "(rest)",
                     pl_cpus_str(pl_set_for(PK_SPU, false), sp, sizeof sp), s_pl_have_spu ? "" : "(rest)",
                     pl_cpus_str(pl_set_for(PK_PPU, false), pp, sizeof pp), s_pl_have_ppu ? "" : "(rest)",
-                    s_pl_audio_spu >= 0 ? pl_cpus_str(&s_pl_audio_cpus, au, sizeof au) : "-",
+                    s_pl_audio_spu >= 0 || s_pl_aud_groups ? pl_cpus_str(&s_pl_audio_cpus, au, sizeof au) : "-",
                     pl_cpus_str(&s_pl_slow, bs, sizeof bs), pl_cpus_str(&s_pl_rest, re, sizeof re));
         }
     } else {
@@ -929,6 +1017,14 @@ extern "C" void ps3_android_adpf_register_thread(int32_t tid)
     }
     s_adpf_tids[s_adpf_num_tids++] = tid;
     if (s_adpf_sess && s_adpf_api.setThreads) adpf_set_threads_locked();
+}
+
+/* runtime/syscalls/lv2_register.c (weak there): an SPU host thread starting,
+ * with its thread group. Thread placement only (off: a flag test). */
+extern "C" void ps3_android_spu_thread_group(uint32_t group_id, uint32_t index, uint32_t group_threads,
+                                             int32_t group_prio, const char* group_name)
+{
+    pl_note_spu_group(group_id, index, group_threads, group_prio, group_name);
 }
 
 /* main.cpp, per presented frame: the time since the last one. */
