@@ -161,6 +161,12 @@ static inline int q_eq(Q a, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3)
 }
 static inline int q_same(Q a, Q b) { return memcmp(&a, &b, sizeof a) == 0; }
 
+/* ptr + bytes stays inside local store; no unsigned wrap when bytes > SPU_LS_SIZE. */
+static inline int ls_fits(uint32_t ptr, uint32_t bytes)
+{
+    return bytes <= SPU_LS_SIZE && ptr <= SPU_LS_SIZE - bytes;
+}
+
 /* ------------------------------------------------------------------ overlap guard */
 typedef struct { uint32_t lo, hi; int w; } Span;
 
@@ -1155,7 +1161,7 @@ static int edge_xform(u128* const gpr, uint8_t* ls, uint32_t csr)
     const uint32_t outPtr = word_at(ls, S + 0x10u + 4u * posIdx);
     const uint32_t bytes  = numQuads * 64u;
     if ((inPtr & 15u) || (outPtr & 15u) ||
-        inPtr > SPU_LS_SIZE - bytes || outPtr > SPU_LS_SIZE - bytes) {
+        !ls_fits(inPtr, bytes) || !ls_fits(outPtr, bytes)) {
         if (s_stats) __atomic_fetch_add(&s_fb[3], 1, __ATOMIC_RELAXED);
         return 0;
     }
@@ -1630,7 +1636,7 @@ static int edge_skin(u128* const gpr, uint8_t* ls, uint32_t csr)
     const uint32_t normPtr  = word_at(ls, S + 0x60u);
     const int nonUnif       = (skinMode == 3u || skinMode == 6u) && (normPtr != 0u);
 
-    uint32_t vecPtrs[8];
+    uint32_t vecPtrs[9];             /* worst case: normal + 4 tangents + 4 binormals */
     uint32_t numVec = 0u;
     if (!nonUnif && normPtr != 0u) vecPtrs[numVec++] = normPtr;
     uint32_t tanPtrs[4], binPtrs[4];
@@ -1667,17 +1673,17 @@ static int edge_skin(u128* const gpr, uint8_t* ls, uint32_t csr)
     /* Alignment and bounds checks */
     if ((M & 15u) || (posPtr & 15u) || (scratchPtr & 15u) ||
         (is4Bone && (W & 15u)) ||
-        M > SPU_LS_SIZE - matInBytes || W > SPU_LS_SIZE - wBytes ||
-        posPtr > SPU_LS_SIZE - posBytes || scratchPtr > SPU_LS_SIZE - scrBytes) {
+        !ls_fits(M, matInBytes) || !ls_fits(W, wBytes) ||
+        !ls_fits(posPtr, posBytes) || !ls_fits(scratchPtr, scrBytes)) {
         if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
         return 0;
     }
-    if (nonUnif && ((normPtr & 15u) || normPtr > SPU_LS_SIZE - normBytes)) {
+    if (nonUnif && ((normPtr & 15u) || !ls_fits(normPtr, normBytes))) {
         if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
         return 0;
     }
     for (uint32_t s = 0; s < numVec; s++) {
-        if ((vecPtrs[s] & 15u) || vecPtrs[s] > SPU_LS_SIZE - normBytes) {
+        if ((vecPtrs[s] & 15u) || !ls_fits(vecPtrs[s], normBytes)) {
             if (s_stats) __atomic_fetch_add(&s_fb[4], 1, __ATOMIC_RELAXED);
             return 0;
         }
@@ -2071,9 +2077,9 @@ static int edge_cull(spu_context* ctx, u128* const gpr, uint8_t* ls, uint32_t cs
     const uint32_t vertsPtr = outPtr + vOffB;
 
     if ((idxPtr & 15u) || (outPtr & 15u) || (inPtr & 15u) || !vBytes ||
-        idxPtr > SPU_LS_SIZE - idxBytes ||
-        inPtr  > SPU_LS_SIZE - vBytes ||
-        outPtr > SPU_LS_SIZE - vBytes ||
+        !ls_fits(idxPtr, idxBytes) ||
+        !ls_fits(inPtr, vBytes) ||
+        !ls_fits(outPtr, vBytes) ||
         vertOffset > (SPU_LS_SIZE >> 4) || vertsPtr > SPU_LS_SIZE) {
         if (s_stats) __atomic_fetch_add(&s_fb[5], 1, __ATOMIC_RELAXED);
         return 0;
